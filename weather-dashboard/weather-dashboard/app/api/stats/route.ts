@@ -115,6 +115,31 @@ export async function GET(req: NextRequest) {
     dedupe: sp.get("dedupe") !== "0",
   };
 
+  // Stopgap: a request with no dimensions only needs the registry. Loading the
+  // feature table here is what timed out behind Cloudflare (HTTP 524). total_rows
+  // stays 0 and computed_at stays null until a dimension is selected. Replace this
+  // with countDocuments plus one findOne for computed_at.
+  if (dimensions.length === 0) {
+    return NextResponse.json({
+      dimensions: [],
+      filters: {
+        cities: filters.cities,
+        regions: filters.regions,
+        dateFrom: filters.dateFrom,
+        dateTo: filters.dateTo,
+        methods: filters.methods,
+        minCount: filters.minCount,
+        resolvedOnly: filters.resolvedOnly,
+        dedupe: filters.dedupe,
+      },
+      buckets: [],
+      total_rows: 0,
+      dimension_registry: serializeRegistry(),
+      computed_at: null,
+      source: statsSource(),
+    });
+  }
+
   try {
     const { buckets, totalRows, computedAt } = await aggregate(filters, dimensions);
 
