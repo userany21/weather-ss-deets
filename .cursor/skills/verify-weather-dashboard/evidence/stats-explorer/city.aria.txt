@@ -1,0 +1,133 @@
+url: http://127.0.0.1:4173/stats
+- banner:
+  - link "Weather Dashboard":
+    - /url: /
+  - link "Live now":
+    - /url: /live
+  - link "Stats Explorer":
+    - /url: /stats
+  - text: Sat, Nov 14, 2026
+- main:
+  - link "Regions":
+    - /url: /
+  - text: /Stats Explorer
+  - heading "Stats Explorer" [level=1]
+  - paragraph: Analyze historical and forecasted market data across regions, cities, and timeframes.
+  - text: Dimensions City
+  - combobox "Change City":
+    - option "City" [selected]
+    - option "First-Tick Price"
+    - option "Leader before Hour-N"
+    - option "Method"
+    - option "Final Rank"
+    - option "First-Tick Hour"
+    - option "Day of Week"
+    - option "Region"
+    - option "Rank before Hour-N"
+    - option "Price at Hour-N"
+    - option "Lead Margin before Hour-N"
+    - option "Rank Trend before Hour-N"
+    - option "Final Tick Count"
+    - option "Remove"
+  - text: Add dimension
+  - combobox "Add dimension":
+    - option "Add dimension" [disabled] [selected]
+    - option "First-Tick Price"
+    - option "Leader before Hour-N"
+    - option "Method"
+    - option "Final Rank"
+    - option "First-Tick Hour"
+    - option "Day of Week"
+    - option "Region"
+    - option "Rank before Hour-N"
+    - option "Price at Hour-N"
+    - option "Lead Margin before Hour-N"
+    - option "Rank Trend before Hour-N"
+    - option "Final Tick Count"
+  - text: Quick ranges
+  - button "+ First-Tick Price"
+  - button "+ Leader before Hour-N"
+  - button "City" [disabled]
+  - button "+ Method"
+  - button "+ Final Rank"
+  - button "+ First-Tick Hour"
+  - button "+ Day of Week"
+  - button "Region"
+  - button "+ Rank before Hour-N"
+  - button "+ Price at Hour-N"
+  - button "+ Lead Margin before Hour-N"
+  - button "+ Rank Trend before Hour-N"
+  - button "+ Final Tick Count"
+  - text: Filters Method
+  - combobox:
+    - option "All methods" [selected]
+    - option "Combined"
+    - option "Linear"
+    - option "Reciprocal"
+  - text: Date range
+  - textbox "From date"
+  - textbox "To date"
+  - text: Min sample / bucket
+  - spinbutton: "10"
+  - checkbox "Resolved markets only" [checked]
+  - text: Resolved markets only
+  - checkbox "Count each bet once" [checked]
+  - text: Count each bet once Cities
+  - textbox "Search cities":
+    - /placeholder: Search cities...
+    - text: tokyo
+  - button "Select all asia cities"
+  - button "asia" [expanded]
+  - checkbox "tokyo"
+  - text: tokyo
+  - heading "Market price over the day" [level=2]
+  - text: 1 bucket · 10 rows · feature table 10/15/2026
+  - button "Avg Edge"
+  - button "Win Rate"
+  - img: Seattle 0¢ 15¢ 30¢ 45¢ 60¢
+  - heading "Market price details" [level=2]
+  - text: Edge = outcome − the first-tick price
+  - table:
+    - rowgroup:
+      - row "Bucket Count⇅ Resolved⇅ Avg Edge Win Rate⇅":
+        - columnheader "Bucket"
+        - columnheader "Count⇅"
+        - columnheader "Resolved⇅"
+        - columnheader "Avg Edge"
+        - columnheader "Win Rate⇅"
+    - rowgroup:
+      - row "seattle → 10 10 +60.0¢ 100.0% Expand rows":
+        - cell "seattle →"
+        - cell "10"
+        - cell "10"
+        - cell "+60.0¢"
+        - cell "100.0%"
+        - cell "Expand rows":
+          - button "Expand rows"
+  - heading "Local Times" [level=2]
+  - button "Americas" [expanded]
+  - list:
+    - listitem: san francisco 17:43
+    - listitem: seattle 17:43
+    - listitem: los angeles 17:43
+    - listitem: nyc 20:43
+    - listitem: atlanta 20:43
+    - listitem: miami 20:43
+  - button "Europe" [expanded]
+  - list:
+    - listitem: london 01:43
+    - listitem: munich 02:43
+    - listitem: milan 02:43
+    - listitem: amsterdam 02:43
+    - listitem: madrid 02:43
+    - listitem: paris 02:43
+  - button "Asia" [expanded]
+  - list:
+    - listitem: hong kong 09:43
+    - listitem: shenzhen 09:43
+    - listitem: beijing 09:43
+    - listitem: shanghai 09:43
+    - listitem: tokyo 10:43
+    - listitem: seoul 10:43
+    - listitem: singapore 09:43
+- alert
