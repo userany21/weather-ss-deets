@@ -881,6 +881,7 @@ export async function aggregate(
   totalRows: number;
   computedAt: Date | null;
 }> {
+  if (dimensions.length === 0) return aggregateLanding(filters);
   if (statsSource() === "bet_features") return aggregateFromBets(filters, dimensions);
   const db = await getDb();
   const col = db.collection<FeatureRow>("stats_features");
@@ -1400,21 +1401,105 @@ function buildBetMatch(filters: StatsFilters): Record<string, unknown> {
   return match;
 }
 
+const BET_FIELDS = [
+  "city", "local_date", "bracket", "method", "first_tick_price_cents",
+  "first_tick_hour", "has_price", "final_tick_count", "final_rank",
+  "resolved", "won", "first_tick_gate_open", "close_price_cents",
+  "hour_first_price_cents", "rank", "is_leader", "lead_margin",
+  "tick_count", "gate_open", "computed_at",
+] as const;
+
+const BET_PROJECTION: Record<string, 0 | 1> = { _id: 0 };
+for (const f of BET_FIELDS) BET_PROJECTION[f] = 1;
+
+const BET_CACHE_TTL_MS = 5 * 60 * 1000;
+const BET_CACHE_MAX = 3;
+const betRowCache = new Map<string, { at: number; rows: FeatureRow[] }>();
+const betRowInflight = new Map<string, Promise<FeatureRow[]>>();
+
+/** Loads bet_features rows once per filter set. Dimensions are not part of the key. */
+async function loadBetRows(filters: StatsFilters): Promise<FeatureRow[]> {
+  const match = buildBetMatch(filters);
+  const key = JSON.stringify(match);
+  const hit = betRowCache.get(key);
+  if (hit && Date.now() - hit.at < BET_CACHE_TTL_MS) return hit.rows;
+
+  let pending = betRowInflight.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const db = await getDb();
+      const col = db.collection<BetFeatureDoc>("bet_features");
+      const rows: FeatureRow[] = [];
+      const cursor = col.find(match, { projection: BET_PROJECTION }).batchSize(5000);
+      for await (const doc of cursor) rows.push(betDocToRow(doc));
+      betRowCache.delete(key);
+      betRowCache.set(key, { at: Date.now(), rows });
+      while (betRowCache.size > BET_CACHE_MAX) {
+        const oldest = betRowCache.keys().next().value;
+        if (oldest === undefined) break;
+        betRowCache.delete(oldest);
+      }
+      return rows;
+    })().finally(() => betRowInflight.delete(key));
+    betRowInflight.set(key, pending);
+  }
+  try {
+    return await pending;
+  } catch (err) {
+    if (hit) return hit.rows; // stale data is better than a failed page
+    throw err;
+  }
+}
+
+let betComputedAtCache: { at: number; value: Date | null } | null = null;
+
+async function latestBetComputedAt(): Promise<Date | null> {
+  if (betComputedAtCache && Date.now() - betComputedAtCache.at < 60_000) {
+    return betComputedAtCache.value;
+  }
+  const db = await getDb();
+  const latest = (await db
+    .collection<BetFeatureDoc>("bet_features")
+    .findOne({}, { sort: { computed_at: -1 }, projection: { computed_at: 1 } })) as unknown as
+    | { computed_at?: string }
+    | null;
+  const value = latest?.computed_at ? new Date(latest.computed_at) : null;
+  betComputedAtCache = { at: Date.now(), value };
+  return value;
+}
+
+/** No dimension selected: count only. Never load the rows. */
+async function aggregateLanding(
+  filters: StatsFilters
+): Promise<{ buckets: BucketResult[]; totalRows: number; computedAt: Date | null }> {
+  const db = await getDb();
+  if (statsSource() === "bet_features") {
+    const match = buildBetMatch(filters);
+    const col = db.collection<BetFeatureDoc>("bet_features");
+    const [totalRows, computedAt] = await Promise.all([
+      Object.keys(match).length === 0 ? col.estimatedDocumentCount() : col.countDocuments(match),
+      latestBetComputedAt(),
+    ]);
+    return { buckets: [], totalRows, computedAt };
+  }
+  const match = buildMongoMatch(filters);
+  const col = db.collection<FeatureRow>("stats_features");
+  const [totalRows, latestDoc] = await Promise.all([
+    Object.keys(match).length === 0 ? col.estimatedDocumentCount() : col.countDocuments(match),
+    col.findOne({}, { sort: { computed_at: -1 }, projection: { computed_at: 1 } }),
+  ]);
+  const computedAt =
+    (latestDoc as unknown as { computed_at?: Date } | null)?.computed_at ?? null;
+  return { buckets: [], totalRows, computedAt };
+}
+
 async function aggregateFromBets(
   filters: StatsFilters,
   dimensions: DimensionSpec[]
 ): Promise<{ buckets: BucketResult[]; totalRows: number; computedAt: Date | null }> {
-  const db = await getDb();
-  const col = db.collection<BetFeatureDoc>("bet_features");
-  const docs = (await col.find(buildBetMatch(filters)).toArray()) as unknown as BetFeatureDoc[];
-  const rows = docs.map(betDocToRow);
+  const rows = await loadBetRows(filters);
   const totalRows = rows.length;
-
-  const latest = (await col.findOne(
-    {},
-    { sort: { computed_at: -1 }, projection: { computed_at: 1 } }
-  )) as unknown as { computed_at?: string } | null;
-  const computedAt = latest?.computed_at ? new Date(latest.computed_at) : null;
+  const computedAt = await latestBetComputedAt();
 
   if (dimensions.length === 0 || rows.length === 0) {
     return { buckets: [], totalRows, computedAt };
@@ -1504,9 +1589,8 @@ async function getRowsForBucketFromBets(
 ): Promise<{ rows: DrillRow[]; bucketLabel: string }> {
   const db = await getDb();
   const col = db.collection<BetFeatureDoc>("bet_features");
-  const docs = (await col.find(buildBetMatch(filters)).toArray()) as unknown as BetFeatureDoc[];
   const bets = scoreMatchedRows(
-    rowsMatching(docs.map(betDocToRow), dimensions, targetParts),
+    rowsMatching(await loadBetRows(filters), dimensions, targetParts),
     dimensions,
     { requireResolved: true, dedupe: filters.dedupe !== false }
   );

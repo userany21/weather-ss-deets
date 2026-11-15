@@ -107,27 +107,27 @@ url: http://127.0.0.1:4173/stats
   - heading "Local Times" [level=2]
   - button "Americas" [expanded]
   - list:
-    - listitem: san francisco 17:43
-    - listitem: seattle 17:43
-    - listitem: los angeles 17:43
-    - listitem: nyc 20:43
-    - listitem: atlanta 20:43
-    - listitem: miami 20:43
+    - listitem: san francisco 19:49
+    - listitem: seattle 19:49
+    - listitem: los angeles 19:49
+    - listitem: nyc 22:49
+    - listitem: atlanta 22:49
+    - listitem: miami 22:49
   - button "Europe" [expanded]
   - list:
-    - listitem: london 01:43
-    - listitem: munich 02:43
-    - listitem: milan 02:43
-    - listitem: amsterdam 02:43
-    - listitem: madrid 02:43
-    - listitem: paris 02:43
+    - listitem: london 03:49
+    - listitem: munich 04:49
+    - listitem: milan 04:49
+    - listitem: amsterdam 04:49
+    - listitem: madrid 04:49
+    - listitem: paris 04:49
   - button "Asia" [expanded]
   - list:
-    - listitem: hong kong 09:43
-    - listitem: shenzhen 09:43
-    - listitem: beijing 09:43
-    - listitem: shanghai 09:43
-    - listitem: tokyo 10:43
-    - listitem: seoul 10:43
-    - listitem: singapore 09:43
+    - listitem: hong kong 11:49
+    - listitem: shenzhen 11:49
+    - listitem: beijing 11:49
+    - listitem: shanghai 11:49
+    - listitem: tokyo 12:49
+    - listitem: seoul 12:49
+    - listitem: singapore 11:49
 - alert
