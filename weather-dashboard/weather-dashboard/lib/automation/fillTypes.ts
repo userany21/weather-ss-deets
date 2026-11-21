@@ -9,6 +9,8 @@ export interface RuleStats {
 
 export interface Fill {
   id: string;
+  rule_id: string | null;
+  criteria_key: string;
   rule_label: string;
   city: string;
   local_date: string;
@@ -21,3 +23,11 @@ export interface Fill {
   won: boolean | null;
   pnl_usd: number | null;
 }
+
+export interface FilterRule {
+  id: string;
+  label: string;
+  enabled: boolean;
+}
+
+export type HistoryScope = "all" | "enabled";
