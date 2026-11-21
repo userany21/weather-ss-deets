@@ -463,7 +463,7 @@ export default function AutomationAdmin() {
         ) : null}
       </section>
 
-      <BuyHistory fills={fills.data?.fills} summary={fills.data?.summary} limit={FILLS_LIMIT} />
+      <BuyHistory fills={fills.data?.fills} summary={fills.data?.summary} rules={rules.data?.rules} limit={FILLS_LIMIT} />
     </main>
   );
 }
