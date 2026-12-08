@@ -71,11 +71,20 @@ export async function sendBuy(intent: BuyIntent): Promise<BuyReply | null> {
     }
     if (!res.ok) {
       const reason = body && typeof body === "object" && "reason" in body ? String((body as { reason: unknown }).reason) : `http_${res.status}`;
+      console.warn(`[polybot] HTTP ${res.status} reason=${reason} body=${JSON.stringify(body)}`);
       return { status: "rejected", reason };
     }
     if (!body || typeof body !== "object") return { status: "rejected", reason: "bad_reply" };
     return body as BuyReply;
-  } catch {
+  } catch (e) {
+    const err = e instanceof Error ? e : new Error(String(e));
+    let host = "unknown";
+    try {
+      host = new URL(url).host;
+    } catch {
+      host = "bad-url";
+    }
+    console.error(`[polybot] request failed: ${err.name}: ${err.message} (timeoutMs=${timeoutMs}, host=${host})`);
     return null;
   } finally {
     clearTimeout(timer);

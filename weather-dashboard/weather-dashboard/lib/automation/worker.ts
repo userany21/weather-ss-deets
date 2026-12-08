@@ -44,8 +44,15 @@ function envNum(name: string, fallback: number): number {
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 
+const DEBUG = process.env.AUTOMATION_DEBUG === "true";
+function dbg(...a: unknown[]): void {
+  if (DEBUG) console.log("[automation][debug]", ...a);
+}
+
 interface State {
   running: boolean;
+  /** Epoch ms when the in-flight tick started. Used only to log how long a stuck tick has been running. */
+  startedMs: number;
   /** key -> epoch ms. A key is attempted once per process lifetime (36h). PolyBot dedupes across restarts. */
   attempted: Map<string, number>;
   /** Fills PolyBot confirmed but Supabase refused. Retried every pass. Lost on restart, so also logged. */
@@ -56,7 +63,7 @@ interface State {
 const g = globalThis as unknown as { __wxAuto?: State };
 
 function state(): State {
-  if (!g.__wxAuto) g.__wxAuto = { running: false, attempted: new Map(), outbox: [], lastSettleMs: 0 };
+  if (!g.__wxAuto) g.__wxAuto = { running: false, startedMs: 0, attempted: new Map(), outbox: [], lastSettleMs: 0 };
   return g.__wxAuto;
 }
 
@@ -91,9 +98,11 @@ export async function runTick(now: Date = new Date()): Promise<TickSummary> {
   };
   if (st.running) {
     bump(summary, "busy");
+    console.warn(`[automation] tick skipped: previous tick running for ${Math.round((Date.now() - st.startedMs) / 1000)}s`);
     return summary;
   }
   st.running = true;
+  st.startedMs = Date.now();
   try {
     await flushOutbox(st, summary);
 
@@ -115,7 +124,7 @@ export async function runTick(now: Date = new Date()): Promise<TickSummary> {
     purgeAttempts(st, now.getTime());
     st.running = false;
   }
-  if (summary.errors.length > 0) console.error("[automation] tick errors", summary.errors);
+  console.log("[automation] tick", JSON.stringify({ ...summary, ms: Date.now() - st.startedMs }));
   return summary;
 }
 
@@ -147,7 +156,10 @@ async function processRule(
 
     // Cheap pre-check with no database read: is the window open at all?
     const pre = gate({ cls, city, now, ticks: [], ...gateOpts });
-    if (pre.state !== "missing") continue;
+    if (pre.state !== "missing") {
+      bump(summary, `window_${pre.state}`);
+      continue;
+    }
     const localDate = pre.localDate;
 
     const evalKey = `eval|${rule.id}|${city}|${localDate}`;
@@ -161,6 +173,11 @@ async function processRule(
     }
 
     const g2 = gate({ cls, city, now, ticks, ...gateOpts });
+    dbg(
+      `gate ${rule.id} ${city} ${localDate}: ${g2.state}`,
+      `ticks=${ticks.length}`,
+      "label" in g2 ? { label: g2.label, ageMin: Math.round(g2.ageMin * 10) / 10 } : "",
+    );
     if (g2.state === "missing") {
       const missKey = `miss|${evalKey}`;
       if (!st.attempted.has(missKey)) {
@@ -184,6 +201,7 @@ async function processRule(
       if (e instanceof BridgeSkip) {
         // A planned skip, not an error. final = never trade this rule today. Else try again next pass.
         if (e.final) st.attempted.set(evalKey, now.getTime());
+        dbg(`bridge skip ${rule.id}/${city}: ${e.reason} (final=${e.final})`);
         bump(summary, e.reason);
         continue;
       }
@@ -192,6 +210,7 @@ async function processRule(
     }
     st.attempted.set(evalKey, now.getTime());
     summary.evaluated += 1;
+    dbg(`evaluated ${rule.id}/${city}: ${matches.length} match(es)`, matches.map((m) => m.bracket));
 
     const plan = planBuys({
       ruleId: rule.id,
@@ -202,6 +221,7 @@ async function processRule(
       tickDocs: ticks,
       maxBuys: MAX_BUYS_PER_RULE_CITY_DAY,
     });
+    dbg(`plan ${rule.id}/${city}: ${plan.buys.length} buy(s), reason=${plan.reason ?? "ok"}, count=${plan.count}`);
     if (plan.buys.length === 0) {
       bump(summary, plan.reason ?? "no_match");
       if (plan.reason === "too_broad") {
@@ -252,13 +272,18 @@ async function processRule(
         expiresAt: new Date(Date.now() + INTENT_TTL_MS).toISOString(),
       };
 
+      console.log(
+        `[automation] SENDING ${buy.intentId} ${city} ${localDate} ${buy.bracket} stake=$${intent.stakeUsd} max=${intent.maxPriceCents}c signal=${buy.signalPriceCents}c`,
+      );
       const reply = await sendBuy(intent);
+      console.log(`[automation] REPLY ${buy.intentId}`, JSON.stringify(reply));
       if (!reply) {
         bump(summary, "no_reply");
         console.warn(`[automation] no reply from PolyBot for ${buy.intentId} (${city} ${buy.bracket}); nothing stored`);
         continue;
       }
       if (reply.status !== "filled") {
+        console.warn(`[automation] REJECTED ${city} ${buy.bracket}: ${reply.status} ${reply.reason ?? ""}`);
         bump(summary, `rejected_${reply.reason ?? reply.status}`);
         continue;
       }
