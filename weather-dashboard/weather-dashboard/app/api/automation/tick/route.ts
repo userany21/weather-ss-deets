@@ -11,8 +11,14 @@ export const fetchCache = "force-no-store";
  * and is meant to be called on 127.0.0.1 only.
  */
 export async function POST(req: Request) {
-  if (!cronAuthorized(req)) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  if (process.env.AUTOMATION_ENABLED !== "true") return NextResponse.json({ ok: true, enabled: false });
+  if (!cronAuthorized(req)) {
+    console.warn("[automation] tick REJECTED: missing/wrong x-automation-cron header");
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+  if (process.env.AUTOMATION_ENABLED !== "true") {
+    console.warn("[automation] tick IGNORED: AUTOMATION_ENABLED is not 'true'");
+    return NextResponse.json({ ok: true, enabled: false });
+  }
   const summary = await runTick();
   return NextResponse.json({ ok: true, enabled: true, ...summary });
 }
