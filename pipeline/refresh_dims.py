@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Refresh WEATHER.PUBLIC.DIM2 .. DIM10 from fresh bet_features data.
+Refresh DIM2 .. DIM10 (tables in the DuckDB file dims.duckdb) from fresh bet_features data.
 
 What one run does
   1. Asks Mongo for the newest resolved local_date. If that is older than
@@ -10,12 +10,13 @@ What one run does
      could be computed on different data.
   2. Runs combo_search_fast.py once per --max-dims value in --all-dates mode.
      Each run writes <out>/bet_combos_all_dates_dim{N}.csv.
-  3. Only if EVERY search succeeded: loads each CSV into a staging table
-     (DIM{N}_STG), compares row counts with the live table, then replaces all
-     the real tables in ONE transaction. A failure anywhere leaves every DIM
-     table, and so ALL_DIMS, exactly as it was.
-  4. Writes one row per DIM to WEATHER.PUBLIC.DIM_REFRESH_LOG (rows before and
-     after, data_through, when) so analysts can see how fresh the numbers are.
+  3. Only if EVERY search succeeded: builds a brand-new dims.duckdb.new with one
+     table per DIM (dim{N}), compares row counts with the live file, then
+     renames it over dims.duckdb in one step. A failure anywhere leaves the old
+     file exactly as it was. DIMs not in this run, and the refresh log, are
+     copied forward from the old file.
+  4. Appends one row per DIM to the dim_refresh_log table (rows before and
+     after, data_through, when) so you can see how fresh the numbers are.
 
 Put this next to combo_search_fast.py (the weather-stats repo) and run it there.
 The search flags must match how the existing DIM tables were built. The log
@@ -30,10 +31,11 @@ Try the upload path alone, using CSVs you already have:
 
 Env vars (the same .env the search script already reads):
     MONGO_URI, DB_NAME (optional, default "weather")
-    SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_ROLE (optional)
-    SNOWFLAKE_PRIVATE_KEY_FILE (+ SNOWFLAKE_PRIVATE_KEY_PASSPHRASE) or SNOWFLAKE_PASSWORD
 
-    pip install python-dotenv pymongo snowflake-connector-python
+    pip install python-dotenv pymongo duckdb
+
+Query the result (always open read-only so the nightly rebuild is never blocked):
+    duckdb -readonly dims.duckdb
 """
 import argparse
 import csv
@@ -119,82 +121,98 @@ def check_csv(path):
     return rows
 
 
-def connect(args):
-    import snowflake.connector
-
-    kw = dict(
-        account=os.environ["SNOWFLAKE_ACCOUNT"],
-        user=os.environ["SNOWFLAKE_USER"],
-        warehouse=os.environ["SNOWFLAKE_WAREHOUSE"],
-        database=args.database,
-        schema=args.schema,
-    )
-    if os.environ.get("SNOWFLAKE_ROLE"):
-        kw["role"] = os.environ["SNOWFLAKE_ROLE"]
-    if os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE"):
-        kw["private_key_file"] = os.environ["SNOWFLAKE_PRIVATE_KEY_FILE"]
-        if os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"):
-            kw["private_key_file_pwd"] = os.environ["SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"]
-    else:
-        kw["password"] = os.environ["SNOWFLAKE_PASSWORD"]
-    return snowflake.connector.connect(**kw)
+NULL_TOKENS = ["", "nan", "NaN", "inf", "-inf"]  # same NULL_IF the Snowflake COPY used
+TEXT_COLS = ["city", "method", "base", "by", "bucket", "parent"]  # forced to text so types can't drift run to run
 
 
-def stage_table(conn, db, schema, n, path):
-    """Load one CSV into DIM{n}_STG. Touches nothing live. Returns (rows_before, rows_after)."""
-    cur = conn.cursor()
-    target = f"{db}.{schema}.DIM{n}"
-    stage = f"{db}.{schema}.DIM{n}_STG"
-    before = cur.execute(f"SELECT COUNT(*) FROM {target}").fetchone()[0]
-    cur.execute(f"CREATE OR REPLACE TRANSIENT TABLE {stage} LIKE {target}")
-    cur.execute(f"PUT 'file://{path.as_posix()}' @~/dims_refresh/ AUTO_COMPRESS=TRUE OVERWRITE=TRUE")
-    cur.execute(f"""
-        COPY INTO {stage}
-        FROM @~/dims_refresh/
-        FILES = ('{path.name}.gz')
-        FILE_FORMAT = (TYPE = CSV SKIP_HEADER = 1 FIELD_OPTIONALLY_ENCLOSED_BY = '"'
-                       NULL_IF = ('', 'nan', 'NaN', 'inf', '-inf') EMPTY_FIELD_AS_NULL = TRUE)
-        ON_ERROR = ABORT_STATEMENT
-        PURGE = TRUE
-    """)
-    after = cur.execute(f"SELECT COUNT(*) FROM {stage}").fetchone()[0]
-    if after == 0:
-        raise RuntimeError(f"{stage} is empty after COPY; leaving {target} untouched")
-    return before, after
+def _q(value):
+    """SQL string literal."""
+    return "'" + str(value).replace("'", "''") + "'"
 
 
-def swap_all(conn, db, schema, counts, data_through, search_args):
-    """Replace every live DIM table from its staging table in one transaction, and log the run."""
-    cur = conn.cursor()
-    log = f"{db}.{schema}.DIM_REFRESH_LOG"
-    # DDL commits on its own, so it goes before BEGIN.
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS {log} (
-            REFRESHED_AT_UTC TIMESTAMP_NTZ, DIM NUMBER, ROWS_BEFORE NUMBER, ROWS_AFTER NUMBER,
-            DATA_THROUGH DATE, SEARCH_ARGS VARCHAR)
-    """)
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("BEGIN")
+def build_duckdb(db_path, files, data_through, search_args, min_ratio, force):
+    """Build every DIM table in a NEW DuckDB file, then rename it over db_path.
+
+    Any failure (bad CSV, empty table, shrink guard) leaves the live file untouched, which keeps
+    the old all-or-nothing behaviour. DIMs not in `files` and the refresh log are copied forward
+    from the live file. Returns {n: (rows_before, rows_after)}.
+    """
+    import duckdb  # imported here so --no-upload works without it installed
+
+    db_path = Path(db_path)
+    new_path = db_path.with_name(db_path.name + ".new")
+    new_wal = new_path.with_name(new_path.name + ".wal")
+    new_path.unlink(missing_ok=True)
+    new_wal.unlink(missing_ok=True)
+
+    select_list = ", ".join('"by" AS group_by' if c == "by" else f'"{c}"' for c in EXPECTED)
+    types = ", ".join(f"{_q(c)}: 'VARCHAR'" for c in TEXT_COLS)
+    nulls = ", ".join(_q(t) for t in NULL_TOKENS)
+
+    con = duckdb.connect(str(new_path))
+    ok = False
     try:
-        for n, (before, after) in counts.items():
-            cur.execute(f"INSERT OVERWRITE INTO {db}.{schema}.DIM{n} SELECT * FROM {db}.{schema}.DIM{n}_STG")
-            cur.execute(
-                f"INSERT INTO {log} VALUES (%s, %s, %s, %s, %s, %s)",
-                (stamp, n, before, after, data_through, search_args),
-            )
-        cur.execute("COMMIT")
-    except Exception:
-        cur.execute("ROLLBACK")
-        raise
+        con.execute("SET memory_limit = '512MB'")  # small droplet; the auto-buy server shares it
+        prev_tables = set()
+        if db_path.exists():
+            con.execute(f"ATTACH {_q(db_path)} AS prev (READ_ONLY)")
+            prev_tables = {r[0] for r in con.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE database_name = 'prev'").fetchall()}
 
+        counts = {}
+        for n, p in files.items():
+            before = (con.execute(f"SELECT COUNT(*) FROM prev.dim{n}").fetchone()[0]
+                      if f"dim{n}" in prev_tables else 0)
+            con.execute(f"""
+                CREATE TABLE dim{n} AS
+                SELECT {select_list}
+                FROM read_csv({_q(p.as_posix())}, header = true, nullstr = [{nulls}],
+                              types = {{{types}}}, sample_size = -1)
+            """)
+            after = con.execute(f"SELECT COUNT(*) FROM dim{n}").fetchone()[0]
+            if after == 0:
+                raise RuntimeError(f"dim{n} is empty after load; leaving {db_path.name} untouched")
+            counts[n] = (before, after)
+            print(f"DIM{n}: loaded {after:,} rows (live file has {before:,})", flush=True)
 
-def drop_stages(conn, db, schema, dims):
-    cur = conn.cursor()
-    for n in dims:
-        try:
-            cur.execute(f"DROP TABLE IF EXISTS {db}.{schema}.DIM{n}_STG")
-        except Exception as exc:  # cleanup only; never mask the real error
-            print(f"  could not drop DIM{n}_STG: {exc}", flush=True)
+        if not force:
+            shrunk = [f"DIM{n}: {b:,} -> {a:,}" for n, (b, a) in counts.items() if b and a < b * min_ratio]
+            if shrunk:
+                raise RuntimeError(
+                    "refusing to swap, these would shrink below "
+                    f"{min_ratio:g}x of the current rows: {'; '.join(shrunk)}. "
+                    "Check the search flags match how the tables were built, or use --force."
+                )
+
+        # carry forward anything this run didn't rebuild (other DIMs, scratch tables)
+        rebuilt = {f"dim{n}" for n in counts} | {"dim_refresh_log"}
+        for t in sorted(prev_tables - rebuilt):
+            con.execute(f'CREATE TABLE "{t}" AS SELECT * FROM prev."{t}"')
+
+        con.execute("""
+            CREATE TABLE dim_refresh_log (
+                refreshed_at_utc TIMESTAMP, dim INTEGER, rows_before BIGINT, rows_after BIGINT,
+                data_through DATE, search_args VARCHAR)
+        """)
+        if "dim_refresh_log" in prev_tables:
+            con.execute("INSERT INTO dim_refresh_log SELECT * FROM prev.dim_refresh_log")
+        stamp = datetime.now(timezone.utc).replace(tzinfo=None)
+        through = date.fromisoformat(data_through) if data_through else None
+        for n, (b, a) in counts.items():
+            con.execute("INSERT INTO dim_refresh_log VALUES (?, ?, ?, ?, ?, ?)",
+                        [stamp, n, b, a, through, search_args])
+
+        con.close()  # checkpoints everything into the file
+        con = None
+        os.replace(new_path, db_path)  # atomic on Linux; readers keep the old file until they close it
+        ok = True
+        return counts
+    finally:
+        if con is not None:
+            con.close()
+        if not ok:
+            new_path.unlink(missing_ok=True)
+            new_wal.unlink(missing_ok=True)
 
 
 def main():
@@ -206,8 +224,8 @@ def main():
     ap.add_argument("--search-args", default="", help='extra flags for every search, e.g. "--workers 2"')
     ap.add_argument("--dims", default="2-10", help="e.g. 2-10 or 3,5")
     ap.add_argument("--out", default="combo_out")
-    ap.add_argument("--database", default="WEATHER")
-    ap.add_argument("--schema", default="PUBLIC")
+    ap.add_argument("--duckdb", default=str(Path(__file__).with_name("dims.duckdb")),
+                    help="DuckDB file to rebuild (default: dims.duckdb next to this script)")
     ap.add_argument("--lag-days", type=int, default=1,
                     help="stay this many days behind the newest resolved day, so cities that resolve late are settled")
     ap.add_argument("--max-stale-days", type=int, default=3,
@@ -217,16 +235,14 @@ def main():
     ap.add_argument("--force", action="store_true", help="skip the --min-ratio check")
     ap.add_argument("--lock-hours", type=float, default=12,
                     help="a lock file older than this is treated as left over from a crash")
-    ap.add_argument("--skip-search", action="store_true", help="upload existing CSVs only")
-    ap.add_argument("--no-upload", action="store_true", help="run the searches, skip Snowflake")
+    ap.add_argument("--skip-search", action="store_true", help="build from existing CSVs only")
+    ap.add_argument("--no-upload", action="store_true", help="run the searches, skip the DuckDB build")
     args = ap.parse_args()
 
     if LOCK.exists() and time.time() - LOCK.stat().st_mtime < args.lock_hours * 3600:
         sys.exit(f"another refresh looks active ({LOCK.name} is under {args.lock_hours:g}h old); exiting")
     LOCK.write_text(str(os.getpid()))
     t_start = time.time()
-    conn = None
-    dims = []
     try:
         dims = parse_dims(args.dims)
         out = Path(args.out).resolve()
@@ -254,30 +270,11 @@ def main():
         if args.no_upload:
             return
 
-        conn = connect(args)
-        counts = {}
-        for n, p in files.items():  # stage everything first; nothing live changes yet
-            counts[n] = stage_table(conn, args.database, args.schema, n, p)
-            before, after = counts[n]
-            print(f"DIM{n}: staged {after:,} rows (live table has {before:,})", flush=True)
-
-        if not args.force:
-            shrunk = [f"DIM{n}: {b:,} -> {a:,}" for n, (b, a) in counts.items() if b and a < b * args.min_ratio]
-            if shrunk:
-                raise RuntimeError(
-                    "refusing to swap, these would shrink below "
-                    f"{args.min_ratio:g}x of the current rows: {'; '.join(shrunk)}. "
-                    "Check the search flags match how the tables were built, or use --force."
-                )
-
-        swap_all(conn, args.database, args.schema, counts, data_through, args.search_args)
+        counts = build_duckdb(args.duckdb, files, data_through, args.search_args, args.min_ratio, args.force)
         for n, (before, after) in counts.items():
             print(f"DIM{n}: {before:,} -> {after:,} rows", flush=True)
         print(f"done in {(time.time() - t_start) / 60:.1f} min, data through {data_through or 'unknown'}")
     finally:
-        if conn is not None:
-            drop_stages(conn, args.database, args.schema, dims)
-            conn.close()
         LOCK.unlink(missing_ok=True)
 
 

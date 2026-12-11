@@ -1,5 +1,5 @@
 pymongo
 python-dotenv
-snowflake-connector-python[pandas]
+duckdb>=1.2
 numpy
 pandas
