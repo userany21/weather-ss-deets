@@ -2,4 +2,4 @@ node_modules/
 .env
 screenshots/
 *.lock
-pipeline/dims.duckdb*
+pipeline/dims.duckdb*__pycache__/
