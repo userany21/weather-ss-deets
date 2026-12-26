@@ -51,6 +51,7 @@ export async function postTradeDiscord(fill: NewFill): Promise<void> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ content: formatTradeMessage(fill) }),
     cache: "no-store",
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) {
     throw new Error(`Discord webhook failed: ${res.status} ${await res.text()}`);

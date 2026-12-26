@@ -296,6 +296,7 @@ async function processRule(
         continue;
       }
       summary.bought += 1;
+      await storeFill(fill, st);
       if (!reply.duplicate) {
         try {
           await postTradeDiscord(fill);
@@ -303,7 +304,6 @@ async function processRule(
           console.error("[automation] trade discord failed", errMsg(e));
         }
       }
-      await storeFill(fill, st);
     }
   }
 }
