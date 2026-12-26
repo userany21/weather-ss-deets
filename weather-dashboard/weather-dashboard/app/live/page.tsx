@@ -6,6 +6,7 @@ import PriceChart from "@/components/PriceChart";
 import type { EnrichedTick } from "@/lib/weather-transform";
 import { useWeatherStream } from "@/lib/useWeatherStream";
 import { useRouter } from "next/navigation";
+import UpcomingBuys from "@/components/UpcomingBuys";
 
 const fetcher = (url: string) => fetch(url).then((r) => r.json());
 
@@ -85,6 +86,8 @@ export default function LivePage() {
       <p className="text-subtext text-sm mb-6">
         Cities currently inside their 8am–6pm local capture window. Refreshes every 60s.
       </p>
+
+      <UpcomingBuys />
 
       {isLoading && <div className="text-subtext">Checking cities…</div>}
       {!isLoading && liveCities.length === 0 && (

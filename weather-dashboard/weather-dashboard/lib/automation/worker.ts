@@ -11,6 +11,7 @@ import {
 import { BridgeSkip, evaluateRule, type BridgeMatch } from "./liveBridge";
 import { loadTodayTicks, loadWinningBracket, type TickDoc, type TickMethod } from "./mongo";
 import { sendBuy, type BuyIntent, type BuyReply } from "./polybot";
+import { postTradeDiscord } from "./tradeDiscord";
 import {
   fillExists,
   insertFill,
@@ -295,6 +296,13 @@ async function processRule(
         continue;
       }
       summary.bought += 1;
+      if (!reply.duplicate) {
+        try {
+          await postTradeDiscord(fill);
+        } catch (e) {
+          console.error("[automation] trade discord failed", errMsg(e));
+        }
+      }
       await storeFill(fill, st);
     }
   }

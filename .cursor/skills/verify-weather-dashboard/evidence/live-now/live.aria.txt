@@ -1,0 +1,25 @@
+url: http://127.0.0.1:4173/live
+- banner:
+  - link "Weather Dashboard":
+    - /url: /
+  - link "Live now":
+    - /url: /live
+  - link "Stats Explorer":
+    - /url: /stats
+  - text: Sat, Dec 26, 2026
+- main:
+  - heading "Live now" [level=1]
+  - paragraph: Cities currently inside their 8am–6pm local capture window. Refreshes every 60s.
+  - text: "Upcoming: Admin access is not configured"
+  - link "london local 10:42 Linear (weighted avg) Reciprocal (weighted avg) Full day Linear":
+    - heading "london" [level=2]
+    - text: local 10:42
+    - img: 9:00 AM 10:00 AM 11:00 AM 12:00 PM 17 17.75 18.5 19.25 20
+    - text: Linear (weighted avg) Reciprocal (weighted avg)
+    - switch "Full day"
+    - img: 9:00 AM 9:50 AM 10:40 AM 12:00 PM 0 25 50 75 100
+    - list:
+      - listitem:
+        - img
+        - text: Linear
+- alert
