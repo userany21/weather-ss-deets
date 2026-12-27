@@ -39,8 +39,8 @@ async function connectDb() {
     _db = client.db();
     // Ensure the dedup index exists (no-op if already created).
     await _db.collection('sent_ticks').createIndex(
-      { city: 1, local_date: 1, target_time: 1 },
-      { unique: true, name: 'city_1_local_date_1_target_time_1' }
+      { city: 1, local_date: 1, pacing_time: 1 },
+      { unique: true, name: 'city_1_local_date_1_pacing_time_1' }
     );
     console.log('MongoDB connected (raw-ticks outbox + sent_ticks dedup active)');
   } catch (err) {
@@ -50,23 +50,24 @@ async function connectDb() {
 
 // ---------------------------------------------------------------------------
 // Sent-tick dedupe — shared across all processes and restarts.
-// key = city label + local_date + target_time (the scheduled slot, not the
-//       page-scraped pacing string, so we can check BEFORE scraping).
+// key = city label + local_date + pacing_time (the page-scraped value, same
+//       field n8n indexes on).  Checked INSIDE scrapeAndSend once we have the
+//       real pacing string off the page.
 // ---------------------------------------------------------------------------
-async function isSentTick(city, localDate, targetTime) {
+async function isSentTick(city, localDate, pacingTime) {
   if (!_db) return false;
-  const doc = await _db.collection('sent_ticks').findOne({ city, local_date: localDate, target_time: targetTime });
+  const doc = await _db.collection('sent_ticks').findOne({ city, local_date: localDate, pacing_time: pacingTime });
   return !!doc;
 }
 
-async function markTickSent(city, localDate, targetTime) {
+async function markTickSent(city, localDate, pacingTime) {
   if (!_db) return;
   try {
     await _db.collection('sent_ticks').insertOne({
       city,
-      local_date: localDate,
-      target_time: targetTime,
-      sent_at: new Date(),
+      local_date:  localDate,
+      pacing_time: pacingTime,
+      sent_at:     new Date(),
     });
   } catch (err) {
     if (err.code === 11000) return; // another process beat us to it — that's fine
@@ -320,6 +321,15 @@ async function scrapeAndSend(page, slug, label, unit, timezone, region) {
   const localDate  = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date());
   const tickId     = `${label}|${localDate}|${pacingTimeText}`;
 
+  // 0. Dedupe: if this exact city|date|pacing_time was already sent (by this
+  //    process in a prior run, or by a concurrent process), skip everything.
+  //    This is the real guard — keyed on the page-scraped pacing_time, same
+  //    field n8n indexes on weather.reciprocal.
+  if (await isSentTick(label, localDate, pacingTimeText)) {
+    console.log(`  ⏭ ${label} ${pacingTimeText}: already sent — skipping Discord/n8n`);
+    return;
+  }
+
   // 1. Save to outbox BEFORE any delivery attempt.
   //    $setOnInsert means a second scrape for the same tick won't reset delivered:true.
   if (_db) {
@@ -350,6 +360,10 @@ async function scrapeAndSend(page, slug, label, unit, timezone, region) {
 
   // 3. n8n webhook (with retry + outbox mark-delivered on 2xx).
   await sendToN8n(payloadStr, tickId);
+
+  // 4. Mark as sent in the shared dedup store — only reached if both sends
+  //    above didn't throw, so no tick is ever silently lost.
+  await markTickSent(label, localDate, pacingTimeText);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,18 +443,6 @@ async function run() {
 
     for (const { city, target } of dueCities) {
       try {
-        // --- dedupe check (before any scraping) ---
-        const localDate    = new Intl.DateTimeFormat('en-CA', { timeZone: city.tz }).format(new Date());
-        const targetTime   = target.toFormat('h:mm a').toUpperCase(); // e.g. "4:00 PM"
-        if (await isSentTick(city.label, localDate, targetTime)) {
-          console.log(`⏭ ${city.slug}: ${targetTime} already sent by another process — skipping scrape`);
-          const nextTarget   = target.plus({ minutes: city.cadenceMinutes });
-          const withinWindow = nextTarget.hour < END_HOUR;
-          state[city.slug].nextTarget = withinWindow ? nextTarget.toISO() : null;
-          saveState(state);
-          continue;
-        }
-
         await page.goto(`https://wethr.net/market/${city.slug}`, { waitUntil: 'networkidle' });
         const pacing = await getPagePacingTime(page);
 
@@ -458,9 +460,6 @@ async function run() {
 
         console.log(`→ ${city.slug}: pacing reached/passed ${target.toFormat('h:mm a')}, capturing now`);
         await scrapeAndSend(page, city.slug, city.label, city.unit, city.tz, city.region);
-
-        // Mark sent AFTER a successful scrape+send so no tick is ever silently lost.
-        await markTickSent(city.label, localDate, targetTime);
 
         const nextTarget   = target.plus({ minutes: city.cadenceMinutes });
         const withinWindow = nextTarget.hour < END_HOUR;
