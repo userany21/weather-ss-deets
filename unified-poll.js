@@ -11,11 +11,37 @@
 // first is still running exits immediately without touching a browser.
 
 require('dotenv').config();
-const { chromium } = require('playwright');
+const { chromium }   = require('playwright');
+const { MongoClient } = require('mongodb');
 const fs   = require('fs');
 const path = require('path');
 const fetch = require('node-fetch');
 const { DateTime } = require('luxon');
+
+// ---------------------------------------------------------------------------
+// Tiny utility
+// ---------------------------------------------------------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// MongoDB — module-level client, initialised once in run()
+// ---------------------------------------------------------------------------
+let _db = null;
+
+async function connectDb() {
+  if (!process.env.MONGO_URI) {
+    console.warn('MONGO_URI not set — running without outbox');
+    return;
+  }
+  try {
+    const client = new MongoClient(process.env.MONGO_URI);
+    await client.connect();
+    _db = client.db();
+    console.log('MongoDB connected (raw-ticks outbox active)');
+  } catch (err) {
+    console.error('MongoDB connect failed, running without outbox:', err.message);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // City roster — all 19 cities, one place
@@ -148,6 +174,77 @@ async function sendToDiscord(payload) {
 }
 
 // ---------------------------------------------------------------------------
+// n8n webhook sender — retries up to 2 times, 10 s timeout each attempt.
+// Always independent of Discord: a Discord failure does not prevent this.
+// ---------------------------------------------------------------------------
+async function sendToN8n(payloadStr, tickId, extraHeaders = {}) {
+  const url = process.env.N8N_WEBHOOK_URL;
+  const key = process.env.N8N_WEBHOOK_KEY;
+  if (!url || !key) {
+    console.warn('  N8N_WEBHOOK_URL / N8N_WEBHOOK_KEY not set, skipping n8n delivery');
+    return;
+  }
+
+  const MAX_RETRIES = 2;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (attempt > 0) await sleep(2000 * attempt);
+    try {
+      const res = await fetch(url, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': key, ...extraHeaders },
+        body:    JSON.stringify({ content: payloadStr }),
+        timeout: 10_000,
+      });
+      if (res.ok) {
+        if (_db) {
+          await _db.collection('raw-ticks').updateOne(
+            { tick_id: tickId },
+            { $set: { delivered: true, delivered_at: new Date() } }
+          );
+        }
+        console.log(`  n8n delivered: ${tickId}`);
+        return;
+      }
+      console.warn(`  n8n attempt ${attempt + 1} failed: ${res.status} ${await res.text()}`);
+    } catch (err) {
+      console.warn(`  n8n attempt ${attempt + 1} error: ${err.message}`);
+    }
+  }
+  console.error(`  n8n delivery failed after ${MAX_RETRIES + 1} attempts for ${tickId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Outbox resend — called at the top of every run().
+// Only resends ticks whose local_date still matches today for that city.
+// Cross-day ticks are skipped (n8n would timestamp them as today, not tick day).
+// ---------------------------------------------------------------------------
+async function resendUndelivered() {
+  if (!_db) return;
+
+  const undelivered = await _db.collection('raw-ticks').find({ delivered: false }).toArray();
+  if (undelivered.length === 0) return;
+
+  console.log(`Outbox: ${undelivered.length} undelivered tick(s), checking...`);
+
+  for (const tick of undelivered) {
+    const todayLocal = new Intl.DateTimeFormat('en-CA', { timeZone: tick.tz }).format(new Date());
+    if (tick.local_date !== todayLocal) {
+      console.log(`  Skipping cross-day tick: ${tick.tick_id} (was ${tick.local_date}, today is ${todayLocal})`);
+      continue;
+    }
+    console.log(`  Resending: ${tick.tick_id}`);
+    await sendToN8n(tick.payload, tick.tick_id, { 'x-n8n-late': 'true' });
+    // Mark late on the outbox record once delivered (sendToN8n sets delivered:true)
+    if (_db) {
+      await _db.collection('raw-ticks').updateOne(
+        { tick_id: tick.tick_id, delivered: true },
+        { $set: { late: true } }
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Scraper (identical logic from all three old scripts)
 // ---------------------------------------------------------------------------
 async function scrapeAndSend(page, slug, label, unit, timezone, region) {
@@ -187,14 +284,55 @@ async function scrapeAndSend(page, slug, label, unit, timezone, region) {
     models.push({ model: modelName, rank, high, pace });
   }
 
-  await sendToDiscord({ city: label, unit, region, timezone, pacing_time: pacingTimeText, models });
+  const payload    = { city: label, unit, region, timezone, pacing_time: pacingTimeText, models };
+  const payloadStr = JSON.stringify(payload);
+  const localDate  = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date());
+  const tickId     = `${label}|${localDate}|${pacingTimeText}`;
+
+  // 1. Save to outbox BEFORE any delivery attempt.
+  //    $setOnInsert means a second scrape for the same tick won't reset delivered:true.
+  if (_db) {
+    await _db.collection('raw-ticks').updateOne(
+      { tick_id: tickId },
+      {
+        $setOnInsert: {
+          city:         label,
+          local_date:   localDate,
+          pacing_time:  pacingTimeText,
+          tz:           timezone,
+          payload:      payloadStr,
+          delivered:    false,
+          late:         false,
+          created_at:   new Date(),
+        },
+      },
+      { upsert: true }
+    );
+  }
+
+  // 2. Discord — failure is logged but does NOT block n8n delivery.
+  try {
+    await sendToDiscord(payload);
+  } catch (err) {
+    console.error(`  Discord send failed for ${label} ${pacingTimeText}:`, err.message);
+  }
+
+  // 3. n8n webhook (with retry + outbox mark-delivered on 2xx).
+  await sendToN8n(payloadStr, tickId);
 }
 
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 async function run() {
+  // Connect to MongoDB for outbox (non-fatal if unavailable).
+  await connectDb();
+
   const state = loadState();
+
+  // Resend any ticks that weren't delivered in a previous run.
+  // Runs before the browser is launched — it's just HTTP calls.
+  await resendUndelivered();
 
   // Cheaply determine which cities are due — no browser needed yet
   const dueCities = [];
