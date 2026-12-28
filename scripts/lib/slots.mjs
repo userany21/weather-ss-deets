@@ -79,55 +79,40 @@ export function cityLocalDate(tz) {
  * Returns the UTC millisecond timestamp for a given minute-of-day
  * in the city's timezone on a specific local date.
  *
- * Uses the Intl round-trip trick: start with a UTC noon guess and
- * binary-search until the local HH:MM matches the target.
+ * Strategy: sample the tz UTC-offset at noon on localDate (noon UTC is
+ * always on the same calendar day as noon local for any tz within ±14h),
+ * then apply that offset to the target wall-clock time.
+ *
+ * The old Newton-step approach used `Date.UTC(y,m,d, targetH,targetM)` as
+ * a seed — i.e. it treated the local time as if it were UTC.  For east-of-UTC
+ * zones (UTC+8, UTC+9) any slot at or after 16:00 HKT / 15:00 JST would
+ * land on the wrong calendar day because 16:00 "UTC" = midnight+8h = next
+ * local day → Newton corrects by adding +16h → ends up on the next UTC day.
  */
 export function localMinToUTC(localDate, minuteOfDay, tz) {
   const [y, mo, d] = localDate.split('-').map(Number);
   const targetH = Math.floor(minuteOfDay / 60);
   const targetM = minuteOfDay % 60;
 
-  // Rough guess: construct the UTC date from the wall-clock parts + likely
-  // offset.  We use UTC noon as the seed then adjust by what Intl reports.
-  const seed = Date.UTC(y, mo - 1, d, targetH, targetM, 0);
-
-  // One Newton step: check actual local time for `seed`.
-  const parts = new Intl.DateTimeFormat('en-US', {
+  // Sample the offset at noon on localDate.
+  const noonUTC = Date.UTC(y, mo - 1, d, 12, 0, 0);
+  const fmtParts = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
-    hour:     '2-digit',
-    minute:   '2-digit',
-    hour12:   false,
-    year:     'numeric',
-    month:    '2-digit',
-    day:      '2-digit',
-  }).formatToParts(new Date(seed));
-
-  const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
-  const actualH = parseInt(p.hour,   10);
-  const actualM = parseInt(p.minute, 10);
-  const diff    = (targetH * 60 + targetM - actualH * 60 - actualM) * 60_000;
-  const adjusted = seed + diff;
-
-  // Verify (handles DST ambiguity; one extra check is enough in practice).
-  const parts2 = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
+    year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hour12: false,
-  }).formatToParts(new Date(adjusted));
-  const p2 = Object.fromEntries(parts2.map(x => [x.type, x.value]));
-  if (parseInt(p2.hour, 10) !== targetH || parseInt(p2.minute, 10) !== targetM) {
-    // DST edge: try +/- 1 hour
-    for (const delta of [-3_600_000, 3_600_000]) {
-      const p3 = new Intl.DateTimeFormat('en-US', {
-        timeZone: tz,
-        hour: '2-digit', minute: '2-digit', hour12: false,
-      }).formatToParts(new Date(adjusted + delta));
-      const p3obj = Object.fromEntries(p3.map(x => [x.type, x.value]));
-      if (parseInt(p3obj.hour, 10) === targetH && parseInt(p3obj.minute, 10) === targetM) {
-        return adjusted + delta;
-      }
-    }
-  }
-  return adjusted;
+  }).formatToParts(new Date(noonUTC));
+  const p = Object.fromEntries(fmtParts.map(x => [x.type, x.value]));
+
+  // Express the local noon as if it were UTC, then subtract to get the offset.
+  // Result is negative for zones east of UTC (UTC+8 → -28 800 000 ms).
+  const noonLocalMs = Date.UTC(
+    parseInt(p.year), parseInt(p.month) - 1, parseInt(p.day),
+    parseInt(p.hour), parseInt(p.minute), 0
+  );
+  const tzOffsetMs = noonUTC - noonLocalMs;
+
+  // Target UTC = local wall clock treated as UTC + tz offset.
+  return Date.UTC(y, mo - 1, d, targetH, targetM, 0) + tzOffsetMs;
 }
 
 // ── slot arithmetic ───────────────────────────────────────────────────────────
