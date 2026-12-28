@@ -96,7 +96,14 @@ function buildDateFrom() {
 // ---------------------------------------------------------------------------
 
 async function fetchTicks(col, dateFrom) {
-  const match = { bracket: { $ne: null, $exists: true } };
+  const match = {
+    bracket: { $ne: null, $exists: true },
+    // Exclude only ticks with non-empty missing_models; complete backfilled ticks are kept.
+    $or: [
+      { missing_models: { $exists: false } },
+      { missing_models: { $size: 0 } },
+    ],
+  };
   if (CITY_FILTER) match.city = CITY_FILTER;
   if (dateFrom) match.local_date = { $gte: dateFrom };
   return col

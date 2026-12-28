@@ -33,19 +33,37 @@ async function connectDb() {
     console.warn('MONGO_URI not set — running without outbox');
     return;
   }
+  // ── 1. Connect (fatal if this fails) ───────────────────────────────────────
   try {
     const client = new MongoClient(process.env.MONGO_URI);
     await client.connect();
     _db = client.db();
-    // Ensure the dedup index exists (no-op if already created).
-    await _db.collection('sent_ticks').createIndex(
-      { city: 1, local_date: 1, pacing_time: 1 },
-      { unique: true, name: 'city_1_local_date_1_pacing_time_1' }
-    );
-    console.log('MongoDB connected (raw-ticks outbox + sent_ticks dedup active)');
   } catch (err) {
     console.error('MongoDB connect failed, running without outbox:', err.message);
+    return;
   }
+  // ── 2. Drop the stale target_time index.  New rows have no target_time, so
+  //       the unique constraint collapses every row to (city, date, null) and
+  //       allows only one row per city per day — findOne misses all subsequent
+  //       ticks.  Drop it once; the new pacing_time index takes over. ─────────
+  try {
+    await _db.collection('sent_ticks').dropIndex('city_1_local_date_1_target_time_1');
+    console.log('sent_ticks: dropped stale target_time index');
+  } catch (_) { /* index already gone — fine */ }
+  // ── 3. Ensure dedup index (non-fatal, partial filter skips null rows) ──────
+  try {
+    await _db.collection('sent_ticks').createIndex(
+      { city: 1, local_date: 1, pacing_time: 1 },
+      {
+        unique: true,
+        name: 'city_1_local_date_1_pacing_time_1',
+        partialFilterExpression: { pacing_time: { $type: 'string' } },
+      }
+    );
+  } catch (err) {
+    console.warn('sent_ticks dedup index not ready (dedup via findOne only):', err.message);
+  }
+  console.log('MongoDB connected (raw-ticks outbox + sent_ticks dedup active)');
 }
 
 // ---------------------------------------------------------------------------

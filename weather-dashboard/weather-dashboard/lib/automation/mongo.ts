@@ -27,6 +27,7 @@ export type TickMethod = "combined" | "linear" | "reciprocal" | "all";
 export interface TickDoc extends TickLite {
   city: string;
   source: "linear" | "reciprocal";
+  backfilled?: boolean;
 }
 
 /** Today's ticks for one city, from the collections the method needs. `high-temp` is linear. */
@@ -42,7 +43,7 @@ export async function loadTodayTicks(city: string, localDate: string, method: Ti
       .collection(collection)
       .find(
         { city, local_date: localDate },
-        { projection: { _id: 0, city: 1, pacing_time: 1, captured_at: 1, bracket: 1, yes_price_cents: 1, yes_price: 1 } },
+        { projection: { _id: 0, city: 1, pacing_time: 1, captured_at: 1, bracket: 1, yes_price_cents: 1, yes_price: 1, backfilled: 1 } },
       )
       .sort({ captured_at: 1 })
       .limit(500)
@@ -56,6 +57,7 @@ export async function loadTodayTicks(city: string, localDate: string, method: Ti
         bracket: d.bracket == null ? null : String(d.bracket),
         yes_price_cents: d.yes_price_cents == null ? null : Number(d.yes_price_cents),
         yes_price: d.yes_price == null ? null : Number(d.yes_price),
+        backfilled: d.backfilled === true,
       });
     }
   }

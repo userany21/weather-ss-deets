@@ -2,63 +2,6 @@
   "nodes": [
     {
       "parameters": {
-        "resource": "message",
-        "operation": "getAll",
-        "guildId": {
-          "__rl": true,
-          "value": "1433589641956823133",
-          "mode": "list",
-          "cachedResultName": "fwx's server",
-          "cachedResultUrl": "https://discord.com/channels/1433589641956823133"
-        },
-        "channelId": {
-          "__rl": true,
-          "value": "1541701606079463514",
-          "mode": "list",
-          "cachedResultName": "weather-calc",
-          "cachedResultUrl": "https://discord.com/channels/1433589641956823133/1541701606079463514"
-        },
-        "limit": 1,
-        "options": {}
-      },
-      "type": "n8n-nodes-base.discord",
-      "typeVersion": 2,
-      "position": [
-        336,
-        0
-      ],
-      "id": "b482351a-2fb9-429b-bab2-1d297b68a66e",
-      "name": "Get many messages",
-      "webhookId": "58e8b50e-028f-42cb-baaa-6f2a1a005787",
-      "credentials": {
-        "discordBotApi": {
-          "id": "4dzIqPp5YHXycOv6",
-          "name": "kok"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "seconds",
-              "secondsInterval": 10
-            }
-          ]
-        }
-      },
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.3,
-      "position": [
-        160,
-        0
-      ],
-      "id": "5df8887b-804e-444d-b708-cfa0a517e3a1",
-      "name": "Schedule Trigger"
-    },
-    {
-      "parameters": {
         "jsCode": "const item = $input.first().json;\nconst text = item.content;\nlet data;\ntry { data = JSON.parse(text); }\ncatch (e) { throw new Error('Model returned invalid JSON: ' + text); }\n\nconst CITY_TIMEZONES = {\n  'los angeles': 'America/Los_Angeles',\n  'seattle': 'America/Los_Angeles',\n  'san francisco': 'America/Los_Angeles',\n  'nyc': 'America/New_York',\n  'new york': 'America/New_York',\n  'atlanta': 'America/New_York',\n  'miami': 'America/New_York',\n  'hong kong': 'Asia/Hong_Kong',\n  'beijing': 'Asia/Shanghai',\n  'shanghai': 'Asia/Shanghai',\n  'shenzhen': 'Asia/Shanghai',\n  'tokyo': 'Asia/Tokyo',\n  'seoul': 'Asia/Seoul',\n  'singapore': 'Asia/Singapore',\n  'amsterdam': 'Europe/Amsterdam',\n  'london': 'Europe/London',\n  'madrid': 'Europe/Madrid',\n  'milan': 'Europe/Rome',\n  'munich': 'Europe/Berlin',\n  'paris': 'Europe/Paris',\n};\n\nfunction localDateForCity(city) {\n  const tz = CITY_TIMEZONES[city.toLowerCase()];\n  if (!tz) throw new Error(`No timezone mapping for city: \"${city}\"`);\n  return new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());\n}\n\n// Returns a number, or null when the pace is not usable (\"—\", \"\", undefined).\nfunction parsePaceSafe(pace) {\n  if (typeof pace === 'number') return pace;\n  if (typeof pace === 'string') {\n    const rangeMatch = pace.match(/(-?\\+?\\d+(\\.\\d+)?)\\s*to\\s*(-?\\+?\\d+(\\.\\d+)?)/i);\n    if (rangeMatch) {\n      const lo = parseFloat(rangeMatch[1]);\n      const hi = parseFloat(rangeMatch[3]);\n      return (lo + hi) / 2;\n    }\n    const single = parseFloat(pace);\n    if (!Number.isNaN(single)) return single;\n  }\n  return null;\n}\n\nconst MIN_USABLE = 3;\n\nconst models = data.models;\n\n// 1. Drop models with no usable pace.\nconst usable = models\n  .map(m => ({ ...m, paceValue: parsePaceSafe(m.pace) }))\n  .filter(m => m.paceValue !== null);\n\nif (usable.length < MIN_USABLE) {\n  throw new Error(`Only ${usable.length} of ${models.length} models have a usable pace for ${data.city}`);\n}\n\n// 2. Close the gaps: keep the order, renumber ranks 1..N.\nconst ranked = [...usable]\n  .sort((a, b) => a.rank - b.rank)\n  .map((m, i) => ({ ...m, rank: i + 1 }));\n\nconst n = ranked.length;\nlet sumWeighted = 0, sumWeights = 0;\nfor (const m of ranked) {\n  const adjustedHigh = m.high + m.paceValue;\n  const weight = (n + 1) - m.rank;\n  sumWeighted += adjustedHigh * weight;\n  sumWeights += weight;\n}\nconst weightedAvg = Math.round((sumWeighted / sumWeights) * 10) / 10;\n\nreturn [{\n  json: {\n    city: data.city,\n    pacing_time: data.pacing_time,\n    unit: data.unit,\n    weighted_avg: weightedAvg,\n    date: localDateForCity(data.city),\n  }\n}];"
       },
       "type": "n8n-nodes-base.code",
@@ -230,7 +173,8 @@
         0
       ],
       "id": "e7879031-a383-4d32-8875-5123ac5bb60d",
-      "name": "HTTP Request"
+      "name": "HTTP Request",
+      "retryOnFail": true
     },
     {
       "parameters": {
@@ -381,19 +325,6 @@
     },
     {
       "parameters": {
-        "jsCode": "const msg = $input.first().json;\nconst staticData = $getWorkflowStaticData('node');\nconst fingerprint = `${msg.id}:${msg.editedTimestamp || msg.timestamp}`;\n\nif (staticData.lastFingerprint === fingerprint) {\n  return []; // nothing changed since last poll, skip vision + everything else\n}\nstaticData.lastFingerprint = fingerprint;\nreturn [{ json: msg }];"
-      },
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        528,
-        0
-      ],
-      "id": "d730d602-937b-46d9-b237-c56a950df238",
-      "name": "Code in JavaScript4"
-    },
-    {
-      "parameters": {
         "jsCode": "const calc = $('Code in JavaScript2').item.json;\nconst pacingTime = $('Code in JavaScript').item.json.pacing_time;\n\nreturn [{\n  json: {\n    city: calc.city,\n    local_date: calc.date,\n    pacing_time: pacingTime,\n    unit: calc.unit,\n    weighted_avg: $('build event slug').first().json.weighted_avg,\n    bracket: calc.bracket,\n    yes_price: calc.yes_price,\n    yes_price_cents: calc.yes_price_cents,\n    captured_at: new Date().toISOString(),\n  }\n}];"
       },
       "type": "n8n-nodes-base.code",
@@ -452,11 +383,12 @@
         -240
       ],
       "id": "fb36fe2d-8eb1-4033-89f3-e47cd6f576ee",
-      "name": "HTTP Request1"
+      "name": "HTTP Request1",
+      "retryOnFail": true
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst event = Array.isArray(item) ? item[0] : item;\nconst calc = $('Code in JavaScript (Reciprocal)').item.json; // pulls weighted_avg from the OTHER method's calc\nconst weightedAvg = calc.weighted_avg;\nconst rounded = Math.round(weightedAvg);;\n\nconst INVALID_PRICE_THRESHOLD = 0.01;\n\nfunction parseBracket(market) {\n  const title = market.groupItemTitle;\n  if (title.includes('or below')) {\n    const num = parseInt(title.match(/-?\\d+/)[0], 10);\n    return { type: 'below', low: -Infinity, high: num };\n  }\n  if (title.includes('or higher')) {\n    const num = parseInt(title.match(/-?\\d+/)[0], 10);\n    return { type: 'above', low: num, high: Infinity };\n  }\n  const rangeMatch = title.match(/(\\d+)\\s*-\\s*(\\d+)/);\n  if (rangeMatch) return { type: 'range', low: parseInt(rangeMatch[1], 10), high: parseInt(rangeMatch[2], 10) };\n  const num = parseInt(title.match(/-?\\d+/)[0], 10);\n  return { type: 'exact', low: num, high: num };\n}\n\nfunction bracketMatches(bracket, value) {\n  switch (bracket.type) {\n    case 'below': return value <= bracket.high;\n    case 'above': return value >= bracket.low;\n    case 'range': return value >= bracket.low && value <= bracket.high;\n    case 'exact': return value === bracket.low;\n  }\n}\n\nfunction getYesPrice(market) {\n  const clobTokenIds = JSON.parse(market.clobTokenIds);\n  const outcomes = JSON.parse(market.outcomes);\n  const outcomePrices = JSON.parse(market.outcomePrices);\n  const yesIndex = outcomes.indexOf('Yes');\n  if (yesIndex === -1) throw new Error(`No \"Yes\" outcome found in market: ${market.question}`);\n  return { yesPrice: parseFloat(outcomePrices[yesIndex]), yesTokenId: clobTokenIds[yesIndex] };\n}\n\nlet matched = null;\nfor (const market of event.markets) {\n  const bracket = parseBracket(market);\n  if (bracketMatches(bracket, rounded)) { matched = market; break; }\n}\nif (!matched) throw new Error(`No bracket matched ${weightedAvg} (rounded ${rounded}) in ${event.title}`);\n\nlet { yesPrice, yesTokenId } = getYesPrice(matched);\nlet bumped = false;\n\nif (yesPrice < INVALID_PRICE_THRESHOLD) {\n  const sorted = [...event.markets].sort((a, b) => parseBracket(a).low - parseBracket(b).low);\n  const startIdx = sorted.findIndex(m => m.groupItemTitle === matched.groupItemTitle);\n  for (let i = startIdx + 1; i < sorted.length; i++) {\n    const candidate = sorted[i];\n    const { yesPrice: candPrice, yesTokenId: candTokenId } = getYesPrice(candidate);\n    if (candPrice >= INVALID_PRICE_THRESHOLD) {\n      matched = candidate; yesPrice = candPrice; yesTokenId = candTokenId; bumped = true;\n      break;\n    }\n  }\n}\n\nreturn [{\n  json: {\n    city: calc.city,\n    date: calc.date,\n    pacing_time: calc.pacing_time,\n    unit: calc.unit,\n    method: calc.method,\n    weighted_avg: weightedAvg,\n    bracket: matched.groupItemTitle,\n    yes_token_id: yesTokenId,\n    yes_price: yesPrice,\n    yes_price_cents: Math.round(yesPrice * 100),\n    bumped_bracket: bumped,\n    captured_at: new Date().toISOString(),\n  }\n}];"
+        "jsCode": "const item = $input.first().json;\nconst event = Array.isArray(item) ? item[0] : item;\nconst calc = $('Code in JavaScript (Reciprocal)').item.json; // pulls weighted_avg from the OTHER method's calc\n\nconst INVALID_PRICE_THRESHOLD = 0.01;\nconst MAX_OUTSIDE_LADDER = { F: 15, C: 8 }; // further out than this = wrong unit or wrong city\n\nfunction fail(message) {\n  throw new Error(`${message} [${calc.city} | ${event?.title}]`);\n}\n\nif (!event?.markets?.length) fail('No markets in API response');\n\n// ---------- units ----------\n// Accepts F, C, °F, °C, fahrenheit, celsius\nfunction toUnit(value) {\n  const match = String(value ?? '').trim().match(/^°?\\s*(c|celsius|f|fahrenheit)$/i);\n  return match ? match[1][0].toUpperCase() : null;\n}\n\n// The market's own titles are the source of truth, and they must all agree\nfunction getMarketUnit(markets) {\n  const units = new Set(markets.map(m => m.groupItemTitle.match(/°\\s*([CF])/i)?.[1].toUpperCase()));\n  if (units.size !== 1 || units.has(undefined)) fail('Cannot tell market unit from bracket titles');\n  return [...units][0];\n}\n\n// ---------- brackets ----------\nfunction parseBracket(market) {\n  const title = market.groupItemTitle.replace(/−/g, '-').trim();\n\n  // \"42°F to 43°F\", \"42-43°F\", \"-4°F to -3°F\"\n  const range = title.match(/(-?\\d+)\\s*(?:°[CF])?\\s*(?:to|-|–)\\s*(-?\\d+)/i);\n  if (range) return { market, low: Number(range[1]), high: Number(range[2]) };\n\n  // \"31°C\", \"41°F or below\", \"60°F or higher\"\n  const single = title.match(/^(-?\\d+)\\s*(?:°[CF])?\\s*(or below|or lower|or higher|or above)?$/i);\n  if (!single) fail(`Unrecognized bracket title \"${market.groupItemTitle}\"`);\n\n  const num = Number(single[1]);\n  const suffix = (single[2] || '').toLowerCase();\n  if (/below|lower/.test(suffix)) return { market, low: -Infinity, high: num };\n  if (suffix) return { market, low: num, high: Infinity };\n  return { market, low: num, high: num };\n}\n\nconst ladder = event.markets.map(parseBracket).sort((a, b) => a.low - b.low);\n\n// Every whole degree must land in exactly one bracket\nconst complete =\n  ladder[0].low === -Infinity &&\n  ladder[ladder.length - 1].high === Infinity &&\n  ladder.every((b, i) => i === 0 || b.low === ladder[i - 1].high + 1);\nif (!complete) fail(`Bracket gap or overlap: ${ladder.map(b => b.market.groupItemTitle).join(', ')}`);\n\n// ---------- temperature ----------\nconst marketUnit = getMarketUnit(event.markets);\nconst dataUnit = toUnit(calc.unit) ?? fail(`Unknown calc.unit \"${calc.unit}\"`);\n\nconst weightedAvg = Number.parseFloat(calc.weighted_avg);\nif (!Number.isFinite(weightedAvg)) fail(`Bad weighted_avg \"${calc.weighted_avg}\"`);\n\nlet temp = weightedAvg;\nif (dataUnit === 'C' && marketUnit === 'F') temp = weightedAvg * 9 / 5 + 32;\nif (dataUnit === 'F' && marketUnit === 'C') temp = (weightedAvg - 32) * 5 / 9;\nconst rounded = Math.round(temp); // .5 rounds up, same as Polymarket's rule\n\n// Catches a mislabeled unit, which would otherwise silently hit an end bracket\nconst margin = MAX_OUTSIDE_LADDER[marketUnit];\nif (rounded < ladder[0].high - margin || rounded > ladder[ladder.length - 1].low + margin) {\n  fail(`${weightedAvg} labeled ${dataUnit} is implausible for this ${marketUnit} market`);\n}\n\n// ---------- price ----------\nfunction getYesPrice(market) {\n  const clobTokenIds = JSON.parse(market.clobTokenIds);\n  const outcomes = JSON.parse(market.outcomes);\n  const outcomePrices = JSON.parse(market.outcomePrices);\n  const yesIndex = outcomes.indexOf('Yes');\n  if (yesIndex === -1) fail(`No \"Yes\" outcome in market: ${market.question}`);\n  return { yesPrice: parseFloat(outcomePrices[yesIndex]), yesTokenId: clobTokenIds[yesIndex] };\n}\n\nlet index = ladder.findIndex(b => rounded >= b.low && rounded <= b.high);\nlet { yesPrice, yesTokenId } = getYesPrice(ladder[index].market);\nlet bumped = false;\n\n// Dead bracket: move up to the next one that is still priced\nif (yesPrice < INVALID_PRICE_THRESHOLD) {\n  for (let i = index + 1; i < ladder.length; i++) {\n    const next = getYesPrice(ladder[i].market);\n    if (next.yesPrice >= INVALID_PRICE_THRESHOLD) {\n      ({ yesPrice, yesTokenId } = next);\n      index = i;\n      bumped = true;\n      break;\n    }\n  }\n}\nconst matched = ladder[index].market;\n\nreturn [{\n  json: {\n    city: calc.city,\n    date: calc.date,\n    pacing_time: calc.pacing_time,\n    unit: calc.unit,\n    method: calc.method,\n    weighted_avg: calc.weighted_avg,\n    bracket: matched.groupItemTitle.replace(/°[CF] to /, '-'), // stored as \"42-43°F\"\n    yes_token_id: yesTokenId,\n    yes_price: yesPrice,\n    yes_price_cents: Math.round(yesPrice * 100),\n    bumped_bracket: bumped,\n    captured_at: new Date().toISOString(),\n  }\n}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -620,31 +552,55 @@
       "typeVersion": 1,
       "id": "8614bea7-054a-4d8d-98a8-0bc649f1fecd",
       "name": "Sticky Note2"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "39c55d58-b4de-4c49-b403-ca7a47b75521",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        144,
+        -16
+      ],
+      "id": "827a81e4-393f-4d77-a5a8-1e161205c663",
+      "name": "Webhook",
+      "webhookId": "39c55d58-b4de-4c49-b403-ca7a47b75521",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "gCEZshgWPpA8yuUG",
+          "name": "wh weather-calc hx"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "12e787fa-912f-4560-90de-5560514e597c",
+              "name": "content",
+              "value": "={{ $json.body.content }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        352,
+        -16
+      ],
+      "id": "f4ed16a2-f2e3-44a6-8947-88ead298bcee",
+      "name": "Edit Fields"
     }
   ],
   "connections": {
-    "Get many messages": {
-      "main": [
-        [
-          {
-            "node": "Code in JavaScript4",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Schedule Trigger": {
-      "main": [
-        [
-          {
-            "node": "Get many messages",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Code in JavaScript": {
       "main": [
         [
@@ -749,22 +705,6 @@
         ]
       ]
     },
-    "Code in JavaScript4": {
-      "main": [
-        [
-          {
-            "node": "Code in JavaScript",
-            "type": "main",
-            "index": 0
-          },
-          {
-            "node": "Code in JavaScript (Reciprocal)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Code in JavaScript5": {
       "main": [
         [
@@ -847,6 +787,33 @@
         [
           {
             "node": "Code in JavaScript8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript (Reciprocal)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code in JavaScript",
             "type": "main",
             "index": 0
           }

@@ -248,7 +248,14 @@ def load_raw(db, city, since=None):
     }
     out = []
     for collection, method in TICK_SOURCES:
-        query = {}
+        query = {
+            # Exclude only ticks with non-empty missing_models.
+            # Complete backfilled ticks (missing_models absent or []) are kept.
+            "$or": [
+                {"missing_models": {"$exists": False}},
+                {"missing_models": {"$size": 0}},
+            ],
+        }
         if city:
             query["city"] = city
         if since:

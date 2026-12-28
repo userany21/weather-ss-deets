@@ -475,6 +475,15 @@ export async function getLiveFeatures(
   const baseMatch = {
     $or: cityDateFilter,
     bracket: { $ne: null, $exists: true },
+    // Exclude only ticks with non-empty missing_models; complete backfilled ticks are kept.
+    $and: [
+      {
+        $or: [
+          { missing_models: { $exists: false } },
+          { missing_models: { $size: 0 } },
+        ],
+      },
+    ],
   };
 
   const projection = {

@@ -299,6 +299,110 @@ test('unknown city does not throw', () => {
   assert.equal(e.gate({ cls: closing11, city: 'atlantis', now: utc(2026, 11, 4, 2, 31), ticks: [] }).state, 'unknown_city');
 });
 
+// ---- backfill guard (worker-level logic, documented here as spec) -----------------------
+//
+// The worker checks: if gate().state === 'ready' AND every tick whose
+// pacing_time === g2.label has backfilled === true → skip, do NOT mark attempted.
+//
+// These tests confirm gate() itself is unaffected by the backfilled field;
+// the guard lives in worker.ts.  The gate tests just verify it still returns
+// 'ready' so the worker can apply the guard.
+
+test('gate returns ready for a backfilled closing tick (guard fires in worker, not gate)', () => {
+  const backfilledTick = { pacing_time: '11:30 AM', captured_at: utc(2026, 11, 4, 2, 31), bracket: '12°C', yes_price_cents: 40, backfilled: true };
+  const r = e.gate({ cls: closing11, city: 'seoul', now: utc(2026, 11, 4, 2, 32), ticks: [backfilledTick] });
+  // gate returns ready — worker will apply the backfill guard.
+  assert.equal(r.state, 'ready');
+  assert.equal(r.label, '11:30 AM');
+});
+
+test('gate returns ready for a backfilled first-tick (guard fires in worker)', () => {
+  const backfilledFirst = { pacing_time: '8:16 AM', captured_at: utc(2026, 11, 4, 16, 17), bracket: '50-51°F', yes_price_cents: 60, backfilled: true };
+  const laterLive       = { pacing_time: '8:22 AM', captured_at: utc(2026, 11, 4, 16, 23), bracket: '50-51°F', yes_price_cents: 62, backfilled: false };
+  // gate picks the EARLIEST tick in the first-tick window → backfilled 8:16 AM
+  const r = e.gate({ cls: { kind: 'first_tick' }, city: 'seattle', now: utc(2026, 11, 4, 16, 24), ticks: [laterLive, backfilledFirst] });
+  assert.equal(r.state, 'ready');
+  assert.equal(r.label, '8:16 AM');
+  // Worker sees that '8:16 AM' is backfilled → skips buy, does NOT mark attempted.
+});
+
+test('gate returns ready for a live closing tick when a backfilled one also exists', () => {
+  // SF 11:32 AM live, 11:47 AM backfilled.  gate() picks 11:47 (the closing tick at :45).
+  // Worker skips on 11:47 backfilled.  11:32 live is NOT substituted as the signal.
+  const liveTick      = { pacing_time: '11:32 AM', captured_at: utc(2026, 11, 4, 19, 33), bracket: '50-51°F', yes_price_cents: 50, backfilled: false };
+  const backfillClose = { pacing_time: '11:47 AM', captured_at: utc(2026, 11, 4, 19, 47), bracket: '50-51°F', yes_price_cents: 48, backfilled: true };
+  const r = e.gate({ cls: closing11, city: 'san francisco', now: utc(2026, 11, 4, 19, 48), ticks: [liveTick, backfillClose] });
+  assert.equal(r.state, 'ready');
+  assert.equal(r.label, '11:47 AM'); // closing is backfilled → worker skips
+});
+
+test('gate returns ready for a live-only closing tick (worker allows buy)', () => {
+  // 11:47 AM live → gate picks it, worker allows buy.
+  const liveTick = { pacing_time: '11:47 AM', captured_at: utc(2026, 11, 4, 19, 47), bracket: '50-51°F', yes_price_cents: 48, backfilled: false };
+  const r = e.gate({ cls: closing11, city: 'san francisco', now: utc(2026, 11, 4, 19, 48), ticks: [liveTick] });
+  assert.equal(r.state, 'ready');
+  assert.equal(r.label, '11:47 AM'); // live → worker proceeds
+});
+
+test('gate returns ready for a live-only first tick (worker allows buy)', () => {
+  const liveTick = { pacing_time: '8:16 AM', captured_at: utc(2026, 11, 4, 16, 17), bracket: '50-51°F', yes_price_cents: 60, backfilled: false };
+  const r = e.gate({ cls: { kind: 'first_tick' }, city: 'seattle', now: utc(2026, 11, 4, 16, 18), ticks: [liveTick] });
+  assert.equal(r.state, 'ready');
+  assert.equal(r.label, '8:16 AM'); // live → worker proceeds
+});
+
+// ── worker guard logic (pure function, no Mongo) ──────────────────────────────
+// The guard is: if signalTicks.every(t => t.backfilled === true) → skip.
+
+function applyBackfillGuard(signalLabel, ticks) {
+  const signalTicks = ticks.filter(t => t.pacing_time === signalLabel);
+  if (signalTicks.length > 0 && signalTicks.every(t => t.backfilled === true)) {
+    return 'skip';
+  }
+  return 'proceed';
+}
+
+test('guard: single backfilled signal tick → skip', () => {
+  assert.equal(
+    applyBackfillGuard('11:47 AM', [
+      { pacing_time: '11:47 AM', backfilled: true },
+    ]),
+    'skip'
+  );
+});
+
+test('guard: single live signal tick → proceed', () => {
+  assert.equal(
+    applyBackfillGuard('11:47 AM', [
+      { pacing_time: '11:47 AM', backfilled: false },
+    ]),
+    'proceed'
+  );
+});
+
+test('guard: backfilled + live at same label → proceed (at least one live)', () => {
+  // Should not happen in practice, but guard is conservative: any live → proceed.
+  assert.equal(
+    applyBackfillGuard('11:47 AM', [
+      { pacing_time: '11:47 AM', backfilled: true },
+      { pacing_time: '11:47 AM', backfilled: false },
+    ]),
+    'proceed'
+  );
+});
+
+test('guard: no tick at signal label → proceed (gate would return missing, not ready)', () => {
+  assert.equal(applyBackfillGuard('11:47 AM', []), 'proceed');
+});
+
+test('guard: signal tick backfilled=undefined treated as live', () => {
+  // A tick without backfilled field is a live tick.
+  assert.equal(
+    applyBackfillGuard('11:47 AM', [{ pacing_time: '11:47 AM' }]),
+    'proceed'
+  );
+});
+
 // ---- planning ----------------------------------------------------------------------------
 
 test('intent ids are deterministic and bracket-specific', () => {

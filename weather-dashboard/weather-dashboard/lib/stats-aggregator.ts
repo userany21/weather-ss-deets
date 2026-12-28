@@ -661,7 +661,15 @@ async function fetchRawTicks(collectionName: string): Promise<RawTickLite[]> {
   return (await db
     .collection(collectionName)
     .find(
-      { bracket: { $ne: null, $exists: true } },
+      {
+        bracket: { $ne: null, $exists: true },
+        // Exclude only ticks whose missing_models is a non-empty array.
+        // Complete backfilled ticks (missing_models: [] or absent) are kept.
+        $or: [
+          { missing_models: { $exists: false } },
+          { missing_models: { $size: 0 } },
+        ],
+      },
       {
         projection: {
           city: 1,

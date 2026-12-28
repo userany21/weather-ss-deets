@@ -195,6 +195,21 @@ async function processRule(
     }
     if (g2.state !== "ready") continue;
 
+    // ── backfill guard ────────────────────────────────────────────────────
+    // If the signal tick (the one gate() chose) is backfilled, skip buying.
+    // Do NOT mark the rule attempted — a later live closing tick in the same
+    // hour can still fire.  A backfilled first tick stays the first tick, so
+    // a later live tick must NOT substitute as the signal.
+    {
+      const signalLabel = g2.label;
+      const signalTicks = ticks.filter((t) => t.pacing_time === signalLabel);
+      if (signalTicks.length > 0 && signalTicks.every((t) => t.backfilled === true)) {
+        dbg(`backfill guard ${rule.id} ${city}: signal tick "${signalLabel}" is backfilled — skip`);
+        bump(summary, "signal_backfilled");
+        continue; // do NOT set attempted — allow a future live tick
+      }
+    }
+
     let matches: BridgeMatch[];
     try {
       matches = await evaluateRule({ by: rule.by_param, criteriaKey: rule.criteria_key, method: rule.method, city, localDate });
