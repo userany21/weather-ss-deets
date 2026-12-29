@@ -304,7 +304,6 @@ async function resendUndelivered() {
 // Scraper (identical logic from all three old scripts)
 // ---------------------------------------------------------------------------
 async function scrapeAndSend(page, slug, label, unit, timezone, region) {
-  await page.goto(`https://wethr.net/market/${slug}`, { waitUntil: 'networkidle' });
   await page.waitForSelector('text=Model Details', { timeout: 15000 });
 
   const header      = page.locator('th[onclick*="sortModelTable"]').filter({ hasText: '7D HI' }).first();
@@ -485,7 +484,7 @@ async function run() {
         console.log(`→ ${city.slug}: pacing reached/passed ${target.toFormat('h:mm a')}, capturing now`);
         await scrapeAndSend(page, city.slug, city.label, city.unit, city.tz, city.region);
 
-        // scrapeAndSend reloads the page, so re-read the pacing it captured
+        // scrapeAndSend stays on the already-loaded city page; re-read the pacing it captured
         const sent   = (await getPagePacingTime(page)) || pacing;
         const sentAt = target.set({ hour: sent.hour, minute: sent.minute });
 
