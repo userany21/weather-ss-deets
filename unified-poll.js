@@ -27,6 +27,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // MongoDB — module-level client, initialised once in run()
 // ---------------------------------------------------------------------------
 let _db = null;
+let _client = null;
 
 async function connectDb() {
   if (!process.env.MONGO_URI) {
@@ -35,9 +36,9 @@ async function connectDb() {
   }
   // ── 1. Connect (fatal if this fails) ───────────────────────────────────────
   try {
-    const client = new MongoClient(process.env.MONGO_URI);
-    await client.connect();
-    _db = client.db();
+    _client = new MongoClient(process.env.MONGO_URI);
+    await _client.connect();
+    _db = _client.db();
   } catch (err) {
     console.error('MongoDB connect failed, running without outbox:', err.message);
     return;
@@ -183,6 +184,11 @@ function computeNextTarget(nowLocal, cadenceMinutes, tickOffsetMinutes) {
   const windowStart = dayStart.set({ hour: START_HOUR, minute: 0 });
   const reference   = nowLocal < windowStart ? windowStart : nowLocal;
   return ticks.find((t) => t >= reference) || null;
+}
+
+function nextTickAfter(time, cadenceMinutes, tickOffsetMinutes) {
+  const ticks = getTicksForDay(time.startOf('day'), cadenceMinutes, tickOffsetMinutes);
+  return ticks.find((t) => t > time) || null;
 }
 
 function isSameLocalDay(isoA, nowLocal) {
@@ -479,14 +485,21 @@ async function run() {
         console.log(`→ ${city.slug}: pacing reached/passed ${target.toFormat('h:mm a')}, capturing now`);
         await scrapeAndSend(page, city.slug, city.label, city.unit, city.tz, city.region);
 
-        const nextTarget   = target.plus({ minutes: city.cadenceMinutes });
-        const withinWindow = nextTarget.hour < END_HOUR;
-        state[city.slug].nextTarget = withinWindow ? nextTarget.toISO() : null;
+        // scrapeAndSend reloads the page, so re-read the pacing it captured
+        const sent   = (await getPagePacingTime(page)) || pacing;
+        const sentAt = target.set({ hour: sent.hour, minute: sent.minute });
+
+        // Advance from the captured time, not the old target, to drop any backlog.
+        // The clock cap stops a stale page reading from skipping the rest of the day.
+        const capturedAt = DateTime.min(sentAt, DateTime.now().setZone(city.tz).plus({ minutes: 1 }));
+        const nextTarget = nextTickAfter(capturedAt, city.cadenceMinutes, city.tickOffsetMinutes);
+
+        state[city.slug].nextTarget = nextTarget ? nextTarget.toISO() : null;
         saveState(state);
 
         console.log(
-          `✓ ${city.slug} captured at pacing ${target.toFormat('h:mm a')}, ` +
-          `next target ${withinWindow ? nextTarget.toFormat('h:mm a') : 'none (past window)'}`
+          `✓ ${city.slug} captured at pacing ${sentAt.toFormat('h:mm a')}, ` +
+          `next target ${nextTarget ? nextTarget.toFormat('h:mm a') : 'none (past window)'}`
         );
       } catch (err) {
         console.error(`✗ ${city.slug} failed:`, err.message);
@@ -497,8 +510,17 @@ async function run() {
   }
 }
 
+// Kill any hung run before its lock counts as stale (15 min)
+setTimeout(() => {
+  console.error('Run exceeded 12 min, exiting');
+  fs.rmSync(LOCK_PATH, { force: true });
+  process.exit(1);
+}, 12 * 60 * 1000).unref();
+
 run()
   .catch((err) => console.error('Fatal error:', err))
-  .finally(() => {
-    if (fs.existsSync(LOCK_PATH)) fs.unlinkSync(LOCK_PATH);
+  .finally(async () => {
+    await _client?.close().catch(() => {});
+    fs.rmSync(LOCK_PATH, { force: true });
+    process.exit(0);
   });
