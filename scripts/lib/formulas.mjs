@@ -194,41 +194,40 @@ export function bracketMatches(bracket, value) {
 
 const INVALID_PRICE_THRESHOLD = 0.01;
 
+/** n8n's rule: price the bracket from the live book. The backfill passes a historical getter. */
+export const livePriceOf = async market => _yesFromOutcomePrices(market).yesPrice;
+
 /**
  * Match a rounded weighted_avg against event markets (linear branch).
+ * priceOf(market) → Promise<number|null>. null means unknown and never bumps
+ * (in JavaScript `null < 0.01` is true, hence the explicit check).
  * Returns { market, yesPrice, yesTokenId, bumped } or throws if no match.
- *
- * Replicates the bump-up logic from "Code in JavaScript2".
  */
-export function matchBracketLinear(markets, weightedAvg) {
+export async function matchBracketLinear(markets, weightedAvg, priceOf = livePriceOf) {
   const rounded = Math.round(weightedAvg);
 
   let matched = null;
   for (const market of markets) {
-    const bracket = parseBracket(market);
-    if (bracketMatches(bracket, rounded)) { matched = market; break; }
+    if (bracketMatches(parseBracket(market), rounded)) { matched = market; break; }
   }
   if (!matched) {
     throw new Error(`No bracket matched ${weightedAvg} (rounded ${rounded})`);
   }
 
-  const { yesPrice: initPrice, yesTokenId: initToken } = _yesFromOutcomePrices(matched);
-  if (initPrice >= INVALID_PRICE_THRESHOLD) {
-    return { market: matched, yesPrice: initPrice, yesTokenId: initToken, bumped: false };
-  }
+  const out = (market, yesPrice, bumped) =>
+    ({ market, yesPrice, yesTokenId: _yesFromOutcomePrices(market).yesTokenId, bumped });
+
+  const price = await priceOf(matched);
+  if (price === null || price >= INVALID_PRICE_THRESHOLD) return out(matched, price, false);
 
   // Dead bracket — walk up to find a live price
   const sorted = [...markets].sort((a, b) => parseBracket(a).low - parseBracket(b).low);
   const startIdx = sorted.findIndex(m => m.groupItemTitle === matched.groupItemTitle);
   for (let i = startIdx + 1; i < sorted.length; i++) {
-    const { yesPrice, yesTokenId } = _yesFromOutcomePrices(sorted[i]);
-    if (yesPrice >= INVALID_PRICE_THRESHOLD) {
-      return { market: sorted[i], yesPrice, yesTokenId, bumped: true };
-    }
+    const next = await priceOf(sorted[i]);
+    if (next !== null && next >= INVALID_PRICE_THRESHOLD) return out(sorted[i], next, true);
   }
-
-  // Fallback: return the original even if dead
-  return { market: matched, yesPrice: initPrice, yesTokenId: initToken, bumped: false };
+  return out(matched, price, false);
 }
 
 // ── reciprocal bracket matching (n8n "Code in JavaScript6") ──────────────────
@@ -240,7 +239,7 @@ export function matchBracketLinear(markets, weightedAvg) {
  *
  * dataUnit: 'F' or 'C' (from the calc.unit field).
  */
-export function matchBracketReciprocal(markets, weightedAvg, dataUnit) {
+export async function matchBracketReciprocal(markets, weightedAvg, dataUnit, priceOf = livePriceOf) {
   const MAX_OUTSIDE_LADDER = { F: 15, C: 8 };
 
   function fail(msg) { throw new Error(msg); }
@@ -273,15 +272,6 @@ export function matchBracketReciprocal(markets, weightedAvg, dataUnit) {
     return { market, low: num, high: num };
   }
 
-  function getYesPriceR(market) {
-    const clobTokenIds  = JSON.parse(market.clobTokenIds);
-    const outcomes      = JSON.parse(market.outcomes);
-    const outcomePrices = JSON.parse(market.outcomePrices);
-    const yesIndex      = outcomes.indexOf('Yes');
-    if (yesIndex === -1) fail(`No "Yes" outcome in market: ${market.question}`);
-    return { yesPrice: parseFloat(outcomePrices[yesIndex]), yesTokenId: clobTokenIds[yesIndex] };
-  }
-
   const ladder = markets.map(parseBracketR).sort((a, b) => a.low - b.low);
 
   const complete =
@@ -307,14 +297,14 @@ export function matchBracketReciprocal(markets, weightedAvg, dataUnit) {
   }
 
   let index = ladder.findIndex(b => rounded >= b.low && rounded <= b.high);
-  let { yesPrice, yesTokenId } = getYesPriceR(ladder[index].market);
+  let yesPrice = await priceOf(ladder[index].market);
   let bumped = false;
 
-  if (yesPrice < INVALID_PRICE_THRESHOLD) {
+  if (yesPrice !== null && yesPrice < INVALID_PRICE_THRESHOLD) {
     for (let i = index + 1; i < ladder.length; i++) {
-      const next = getYesPriceR(ladder[i].market);
-      if (next.yesPrice >= INVALID_PRICE_THRESHOLD) {
-        ({ yesPrice, yesTokenId } = next);
+      const next = await priceOf(ladder[i].market);
+      if (next !== null && next >= INVALID_PRICE_THRESHOLD) {
+        yesPrice = next;
         index  = i;
         bumped = true;
         break;
@@ -327,7 +317,7 @@ export function matchBracketReciprocal(markets, weightedAvg, dataUnit) {
     market:     matched,
     bracket:    matched.groupItemTitle.replace(/°[CF] to /, '-'),
     yesPrice,
-    yesTokenId,
+    yesTokenId: _yesFromOutcomePrices(matched).yesTokenId,
     bumped,
   };
 }

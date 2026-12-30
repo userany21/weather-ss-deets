@@ -1,546 +1,294 @@
 /**
- * scripts/backfill-ticks.mjs
+ * scripts/backfill-ticks.mjs — hand-run, current-day missing-tick backfill.
  *
- * Hand-runnable current-day missing-tick backfill.
- * Replays from test.raw-ticks first; rebuilds remaining gaps from Chart.instances.
+ *   node scripts/backfill-ticks.mjs [--city "los angeles"] [--verify]
  *
- * Usage:
- *   node scripts/backfill-ticks.mjs [--city "los angeles"] [--dry-run]
- *
- * Default is DRY-RUN.  Pass --write only after the auto-buy guard is deployed.
- *
- * Rules:
- *   - Current local date only.  Any other --date exits with an error.
- *   - If .poll.lock exists and is <15 min old, stop immediately.
- *   - Never create or hold .poll.lock.
- *   - For each city: replay raw-ticks first, then rebuild with Playwright.
- *   - Slot with multiple raw-ticks → replay EARLIEST pacing_time in the slot.
- *   - Rebuild → EARLIEST chart observation in the slot (pickObsTime).
- *   - If fewer than 3 usable paces: skip slot, log reason.
- *   - If missing_models is non-empty: insert anyway; stats loaders skip it.
- *   - Dry-run: for already-filled slots that also have raw-ticks, compare
- *     reconstructed vs stored values and print any diffs.
- *   - --write refused until auto-buy guard is confirmed deployed.
+ * Dry-run by default. --write stays blocked until the auto-buy guard is deployed.
+ * Replays test.raw-ticks first, rebuilds the rest from the wethr model chart.
+ * The live poller has priority: while .poll.lock is fresh this waits, with no browser open.
  */
-
 import 'dotenv/config';
-import fs           from 'fs';
-import path         from 'path';
+import fs from 'fs';
+import path from 'path';
 import { fileURLToPath } from 'url';
 import { MongoClient } from 'mongodb';
 
 import {
   ALL_CITIES, cityLocalDate, expectedSlots, lastCompletedSlot,
-  cityInfo, slotForTime, pacingLabelToMod, formatLabel, localMinToUTC,
+  slotForTime, pacingLabelToMod, localMinToUTC,
 } from './lib/slots.mjs';
 import {
-  parsePaceSafe, computeLinear, computeReciprocal,
-  buildSlug, formatPaceString,
+  parsePaceSafe, computeLinear, computeReciprocal, buildSlug,
   matchBracketLinear, matchBracketReciprocal,
 } from './lib/formulas.mjs';
-import {
-  fetchEvent, fetchYesPrice, pacingLabelToUTCMs,
-} from './lib/price-fetch.mjs';
-import {
-  launchBrowser, loginPage, closeBrowser, scrapeCity, stripRunTag,
-} from './lib/chart-scrape.mjs';
+import { fetchEvent, fetchYesPrice } from './lib/price-fetch.mjs';
+import { launchBrowser, loginPage, closeBrowser, scrapeCity } from './lib/chart-scrape.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname  = path.dirname(__filename);
-const LOCK_PATH  = path.join(__dirname, '..', '.poll.lock');
-const STALE_MS   = 15 * 60 * 1000;
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LOCK_PATH = path.join(root, '.poll.lock');
+const STALE_MS = 15 * 60 * 1000;
+const MAX_WAIT_MS = 20 * 60 * 1000;
+const VERIFY_SLOTS = 3;
 
-// ── arg parsing ───────────────────────────────────────────────────────────────
-
-const args  = process.argv.slice(2);
-const cidx  = args.indexOf('--city');
+const args = process.argv.slice(2);
+const cidx = args.indexOf('--city');
 const FILTER_CITY = cidx !== -1 ? args[cidx + 1]?.toLowerCase() : null;
-const DRY_RUN     = !args.includes('--write');
-const WRITE       = args.includes('--write');
+const FORCE_VERIFY = args.includes('--verify');
+const WRITE = args.includes('--write');
 
 if (WRITE) {
-  // Guard: refuse --write until auto-buy guard is confirmed.
-  // The plan says this check must remain until guard deployment is confirmed.
-  console.error('\n⛔  --write is blocked until the auto-buy guard is deployed and confirmed.');
-  console.error('    Remove this guard only after the guard is live.\n');
+  console.error('\n⛔  --write is blocked until the auto-buy guard is deployed and confirmed.\n');
   process.exit(1);
 }
+const DRY_RUN = !WRITE;
 
-if (DRY_RUN) {
-  console.log('DRY-RUN mode (default). Pass --write to persist (blocked until auto-buy guard deployed).\n');
+// ── poller lock and browser ──────────────────────────────────────────────────
+
+const lockHeld = () => {
+  try { return Date.now() - fs.statSync(LOCK_PATH).mtimeMs < STALE_MS; } catch { return false; }
+};
+
+let browser = null, page = null;
+async function shutBrowser() {
+  if (browser) await closeBrowser(browser).catch(() => {});
+  browser = page = null;
 }
-
-// ── lock check ────────────────────────────────────────────────────────────────
-
-if (fs.existsSync(LOCK_PATH)) {
-  const age = Date.now() - fs.statSync(LOCK_PATH).mtimeMs;
-  if (age < STALE_MS) {
-    console.log(`⏸  .poll.lock is ${Math.round(age / 1000)}s old (<15 min) — poller is running. Exiting.`);
-    process.exit(0);
+async function ensureBrowser() {
+  if (browser) return;
+  console.log('  Opening browser...');
+  ({ browser, page } = await launchBrowser());
+  await loginPage(page);
+}
+async function waitForPoller() {
+  if (!lockHeld()) return;
+  await shutBrowser(); // never sit on a second Chromium while the poller runs
+  console.log('  ⏸  poller is running, waiting...');
+  const started = Date.now();
+  while (lockHeld()) {
+    if (Date.now() - started > MAX_WAIT_MS) throw new Error('.poll.lock held for over 20 minutes');
+    await new Promise(r => setTimeout(r, 5000));
   }
-  console.log('Stale .poll.lock found (>15 min old) — continuing.');
 }
 
-// ── MongoDB ───────────────────────────────────────────────────────────────────
+// ── MongoDB ──────────────────────────────────────────────────────────────────
 
-const uri = process.env.MONGO_URI;
-if (!uri) { console.error('MONGO_URI not set.'); process.exit(1); }
-
-const client = new MongoClient(uri, { serverSelectionTimeoutMS: 15_000 });
+if (!process.env.MONGO_URI) { console.error('MONGO_URI not set.'); process.exit(1); }
+const client = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15_000 });
 await client.connect();
-const db  = client.db();            // 'test'
-const dbW = client.db('weather');   // weather.high-temp + weather.reciprocal
+const rawCol = client.db().collection('raw-ticks'); // 'test'
+const htCol = client.db('weather').collection('high-temp');
+const rcpCol = client.db('weather').collection('reciprocal');
 
-const htCol  = dbW.collection('high-temp');
-const rcpCol = dbW.collection('reciprocal');
-const rawCol = db.collection('raw-ticks');
-
-// ── city list ─────────────────────────────────────────────────────────────────
-
-const cities = FILTER_CITY
-  ? ALL_CITIES.filter(c => c.label === FILTER_CITY)
-  : ALL_CITIES;
-
+const cities = FILTER_CITY ? ALL_CITIES.filter(c => c.label === FILTER_CITY) : ALL_CITIES;
 if (cities.length === 0) {
   console.error(`Unknown city: ${FILTER_CITY}`);
   await client.close();
   process.exit(1);
 }
 
-const nowUTCMs = Date.now();
+const storedProjection = { _id: 0, pacing_time: 1, weighted_avg: 1, bracket: 1, yes_price_cents: 1 };
+const inSlot = (label, slot, cadence) => {
+  const mod = pacingLabelToMod(label);
+  return mod !== null && mod >= slot.modDay && mod < slot.modDay + cadence;
+};
 
-// ── gap computation helper ────────────────────────────────────────────────────
-
-async function computeGaps(city, localDate) {
-  const slots    = expectedSlots(city.label, localDate);
-  const lastSlot = lastCompletedSlot(city.label, nowUTCMs, localDate);
-  if (!lastSlot) return { slots: [], missing: [], rawTicksBySlot: new Map() };
-
-  const completedSlots = slots.filter(s => s.modDay <= lastSlot.modDay);
-
-  // ── existing collection ticks ─────────────────────────────────────────
-  const [htDocs, rcpDocs] = await Promise.all([
-    htCol.find({ city: city.label, local_date: localDate }, { projection: { pacing_time: 1 } }).toArray(),
-    rcpCol.find({ city: city.label, local_date: localDate }, { projection: { pacing_time: 1 } }).toArray(),
+async function loadDay(city, localDate) {
+  const q = { city: city.label, local_date: localDate };
+  const [ht, rcp, raw] = await Promise.all([
+    htCol.find(q, { projection: storedProjection }).toArray(),
+    rcpCol.find(q, { projection: storedProjection }).toArray(),
+    rawCol.find(q, { projection: { _id: 0, pacing_time: 1, payload: 1, created_at: 1 } }).toArray(),
   ]);
-  const htFilled  = new Set(htDocs.map(d => d.pacing_time).filter(Boolean));
-  const rcpFilled = new Set(rcpDocs.map(d => d.pacing_time).filter(Boolean));
 
-  // ── raw-ticks for today ───────────────────────────────────────────────
-  const rawDocs = await rawCol.find(
-    { city: city.label, local_date: localDate },
-    { projection: { _id: 0, pacing_time: 1, payload: 1 } }
-  ).toArray();
-
-  // Parse raw payloads and group by slot.
-  const rawTicksBySlot = new Map(); // modDay → [parsed_tick]
-  for (const rt of rawDocs) {
-    const slot = slotForTime(city.label, rt.pacing_time, localDate);
+  const rawTicks = [];
+  for (const r of raw) {
+    const slot = slotForTime(city.label, r.pacing_time, localDate);
     if (!slot) continue;
-    if (!rawTicksBySlot.has(slot.modDay)) rawTicksBySlot.set(slot.modDay, []);
-    let parsed;
     try {
-      parsed = JSON.parse(rt.payload);
-    } catch {
-      continue;
-    }
-    parsed._pacingTime  = rt.pacing_time;
-    parsed._slotMod     = slot.modDay;
-    rawTicksBySlot.get(slot.modDay).push(parsed);
+      rawTicks.push({ ...JSON.parse(r.payload), _pacingTime: r.pacing_time, _createdAt: r.created_at, _slotMod: slot.modDay });
+    } catch { /* unreadable payload: ignore */ }
   }
+  rawTicks.sort((a, b) => pacingLabelToMod(a._pacingTime) - pacingLabelToMod(b._pacingTime));
 
-  // ── missing slots ─────────────────────────────────────────────────────
+  const last = lastCompletedSlot(city.label, Date.now(), localDate);
+  const slots = last ? expectedSlots(city.label, localDate).filter(s => s.modDay <= last.modDay) : [];
   const missing = [];
-  for (const slot of completedSlots) {
-    const htFill  = slotsFilledBy(slot, htFilled,  city.cadence);
-    const rcpFill = slotsFilledBy(slot, rcpFilled, city.cadence);
-    if (!htFill || !rcpFill) {
-      const hasRaw = rawTicksBySlot.has(slot.modDay);
-      missing.push({
-        slot,
-        needsHT:  !htFill,
-        needsRcp: !rcpFill,
-        kind:     hasRaw ? 'REPLAY' : 'REBUILD',
-      });
+  for (const slot of slots) {
+    const needsHT = !ht.some(d => inSlot(d.pacing_time, slot, city.cadence));
+    const needsRcp = !rcp.some(d => inSlot(d.pacing_time, slot, city.cadence));
+    if (needsHT || needsRcp) {
+      missing.push({ slot, needsHT, needsRcp, raw: rawTicks.find(r => r._slotMod === slot.modDay) ?? null });
     }
   }
-
-  return { completedSlots, missing, rawTicksBySlot };
+  return { ht, rcp, rawTicks, slots, missing };
 }
 
-function slotsFilledBy(slot, filledSet, cadence) {
-  for (const pt of filledSet) {
-    const mod = pacingLabelToMod(pt);
-    if (mod !== null && mod >= slot.modDay && mod < slot.modDay + cadence) return true;
-  }
-  return false;
-}
+// ── compute one tick ─────────────────────────────────────────────────────────
 
-// ── replay helpers ────────────────────────────────────────────────────────────
+async function computeDocs({ city, localDate, pacingTime, capturedAt, models, extras, event }) {
+  const atMs = localMinToUTC(localDate, pacingLabelToMod(pacingTime), city.tz);
+  const linearAvg = computeLinear(models);
+  const reciprocalAvg = computeReciprocal(models);
 
-/**
- * Build a tick doc from a raw-tick payload (replay path).
- * Uses the EARLIEST pacing_time for this slot (multiple raw-ticks → first one).
- */
-function replayTickDoc(rawTicksForSlot, city, localDate, slot) {
-  // Sort by modDay (pacing_time minute-of-day) and pick the earliest.
-  const sorted = rawTicksForSlot.slice().sort((a, b) => {
-    const ma = pacingLabelToMod(a._pacingTime) ?? 9999;
-    const mb = pacingLabelToMod(b._pacingTime) ?? 9999;
-    return ma - mb;
+  const cache = new Map();
+  const priceOf = market => {
+    const token = JSON.parse(market.clobTokenIds)[JSON.parse(market.outcomes).indexOf('Yes')];
+    if (!cache.has(token)) {
+      cache.set(token, fetchYesPrice(token, atMs).then(r => r.yes_price, e => {
+        console.warn(`    price lookup failed (${market.groupItemTitle}): ${e.message}`);
+        return null;
+      }));
+    }
+    return cache.get(token);
+  };
+  const lin = await matchBracketLinear(event.markets, linearAvg, priceOf);
+  const rcp = await matchBracketReciprocal(event.markets, reciprocalAvg, city.unit, priceOf);
+
+  // The nine fields n8n inserts, plus the backfill columns.
+  const doc = (avg, bracket, price) => ({
+    city: city.label, local_date: localDate, pacing_time: pacingTime, unit: city.unit,
+    weighted_avg: avg, bracket,
+    yes_price: price, yes_price_cents: price === null ? null : Math.round(price * 100),
+    captured_at: capturedAt,
+    backfilled: true, backfill_reason: 'missing_tick', backfilled_at: new Date().toISOString(),
+    ...extras,
   });
-  const tick = sorted[0];
-
   return {
-    models:      tick.models || [],
-    pacingTime:  tick._pacingTime,
-    capturedAt:  new Date().toISOString(), // backfill writes now
-    source:      'replay',
+    htDoc: doc(linearAvg, lin.market.groupItemTitle, lin.yesPrice),
+    rcpDoc: doc(reciprocalAvg, rcp.bracket, rcp.yesPrice),
   };
 }
 
-// ── formula + bracket + price ─────────────────────────────────────────────────
+// ── checks against real ticks ────────────────────────────────────────────────
 
-async function computeDoc(models, pacingTime, capturedAt, city, localDate, missing_models, high_unconfirmed) {
-  const slug      = buildSlug(city.label, localDate);
-  const pacingMs  = pacingLabelToUTCMs(pacingTime, localDate, city.tz);
-
-  // Compute weighted averages.
-  let linearAvg, reciprocalAvg;
-  try { linearAvg     = computeLinear(models);     } catch (e) { return { error: `linear: ${e.message}` }; }
-  try { reciprocalAvg = computeReciprocal(models);  } catch (e) { return { error: `reciprocal: ${e.message}` }; }
-
-  // Fetch event from gamma for bracket structure.
-  let event;
-  try { event = await fetchEvent(slug); } catch (e) { return { error: `fetchEvent: ${e.message}` }; }
-  if (!event?.markets?.length) return { error: 'gamma returned no markets' };
-
-  // Linear bracket.
-  let linMatch;
-  try { linMatch = matchBracketLinear(event.markets, linearAvg); }
-  catch (e) { return { error: `linear bracket: ${e.message}` }; }
-
-  // Reciprocal bracket.
-  let rcpMatch;
-  try { rcpMatch = matchBracketReciprocal(event.markets, reciprocalAvg, city.unit); }
-  catch (e) { return { error: `reciprocal bracket: ${e.message}` }; }
-
-  // Historical yes_price via data-api (not gamma outcomePrices).
-  const [linPrice, rcpPrice] = await Promise.all([
-    fetchYesPrice(linMatch.yesTokenId, pacingMs).catch(e => {
-      console.warn(`    prices-history (linear): ${e.message}`);
-      return { yes_price: null, yes_price_cents: null };
-    }),
-    fetchYesPrice(rcpMatch.yesTokenId, pacingMs).catch(e => {
-      console.warn(`    prices-history (reciprocal): ${e.message}`);
-      return { yes_price: null, yes_price_cents: null };
-    }),
-  ]);
-
-  const baseFields = {
-    city:          city.label,
-    local_date:    localDate,
-    pacing_time:   pacingTime,
-    unit:          city.unit,
-    captured_at:   capturedAt,
-    backfilled:    true,
-    backfill_reason: 'missing_tick',
-    backfilled_at: new Date().toISOString(),
-    missing_models,
-    high_unconfirmed,
-  };
-
-  const htDoc = {
-    ...baseFields,
-    weighted_avg:    linearAvg,
-    bracket:         linMatch.market.groupItemTitle,
-    yes_price:       linPrice.yes_price,
-    yes_price_cents: linPrice.yes_price_cents,
-  };
-
-  const rcpDoc = {
-    ...baseFields,
-    weighted_avg:    reciprocalAvg,
-    bracket:         rcpMatch.bracket,
-    yes_price:       rcpPrice.yes_price,
-    yes_price_cents: rcpPrice.yes_price_cents,
-    method:          'reciprocal_damped065_trimmed1',
-  };
-
-  return { htDoc, rcpDoc, linearAvg, reciprocalAvg };
+/** Formula check: the real tick's own payload against the doc n8n stored for that same pacing_time. */
+function validateFormulas(day) {
+  let ok = 0;
+  const bad = [];
+  for (const tick of day.rawTicks) {
+    for (const [name, docs, fn] of [['linear', day.ht, computeLinear], ['reciprocal', day.rcp, computeReciprocal]]) {
+      const stored = docs.find(d => d.pacing_time === tick._pacingTime && d.backfilled !== true);
+      if (!stored) continue;
+      try {
+        const value = fn(tick.models);
+        if (value === stored.weighted_avg) ok++;
+        else bad.push(`${tick._pacingTime} ${name}: stored ${stored.weighted_avg}, computed ${value}`);
+      } catch (e) { bad.push(`${tick._pacingTime} ${name}: ${e.message}`); }
+    }
+  }
+  console.log(`  Formula check: ${ok} match, ${bad.length} differ`);
+  bad.forEach(b => console.log(`    ⚠ ${b}`));
 }
 
-// ── dry-run validation helper ─────────────────────────────────────────────────
-
-/**
- * For a slot that is already filled and has a raw-tick, compare what we
- * reconstruct with what is stored.  Prints diffs.
- */
-async function validateFilledSlot(city, localDate, slot, rawTicksForSlot, stored_ht, stored_rcp) {
-  const { models, pacingTime } = replayTickDoc(rawTicksForSlot, city, localDate, slot);
-
-  let linAvg, rcpAvg;
-  try { linAvg = computeLinear(models); } catch (e) {
-    console.log(`    [validate ${slot.label}] linear formula error: ${e.message}`);
-    return;
-  }
-  try { rcpAvg = computeReciprocal(models); } catch (e) {
-    console.log(`    [validate ${slot.label}] reciprocal formula error: ${e.message}`);
-    return;
-  }
-
+/** Rebuild check: chart-built paces against the real tick captured at that same minute. */
+function validateRebuild(result, real, day) {
+  let same = 0;
   const diffs = [];
-  if (stored_ht && Math.abs((stored_ht.weighted_avg ?? NaN) - linAvg) > 0.05) {
-    diffs.push(`linear avg: stored=${stored_ht.weighted_avg} computed=${linAvg}`);
+  for (const m of real.models) {
+    const truth = parsePaceSafe(m.pace);
+    if (truth === null) continue;
+    const built = result.models.find(b => b.model === m.model);
+    const value = built ? parsePaceSafe(built.pace) : null;
+    if (value !== null && Math.abs(value - truth) < 0.051) same++;
+    else diffs.push(`${m.model}: live ${m.pace} / chart ${built ? built.pace : 'no line'}`);
   }
-  if (stored_rcp && Math.abs((stored_rcp.weighted_avg ?? NaN) - rcpAvg) > 0.05) {
-    diffs.push(`reciprocal avg: stored=${stored_rcp.weighted_avg} computed=${rcpAvg}`);
-  }
-
-  if (diffs.length > 0) {
-    console.log(`  ⚠ ${slot.label} (filled): diff detected — ${diffs.join('; ')}`);
-    console.log('    If formula mismatch, stop and ask for the live node code.');
-  } else {
-    console.log(`  ✓ ${slot.label} (filled): formulas match stored values`);
-  }
+  let avgs = '';
+  try {
+    const stored = day.ht.find(d => d.pacing_time === real._pacingTime);
+    avgs = `  linear live=${stored?.weighted_avg ?? computeLinear(real.models)} chart=${computeLinear(result.models)}`;
+  } catch (e) { avgs = `  (${e.message})`; }
+  console.log(`  Rebuild check ${real._pacingTime}: ${same}/${same + diffs.length} models match${avgs}`);
+  diffs.forEach(d => console.log(`      ${d}`));
 }
 
-// ── main loop ─────────────────────────────────────────────────────────────────
+// ── main ─────────────────────────────────────────────────────────────────────
 
-let browser = null;
-let page    = null;
-let browserOpen = false;
+let filled = 0, skipped = 0;
+console.log(DRY_RUN ? 'DRY-RUN (nothing is written)\n' : '');
 
-async function ensureBrowser() {
-  if (!browserOpen) {
-    console.log('  Opening browser...');
-    ({ browser, page } = await launchBrowser());
-    await loginPage(page);
-    browserOpen = true;
-    console.log('  Logged in to wethr.net');
-  }
-}
-
-let totalFilled = 0;
-let totalSkipped = 0;
-
-for (const city of cities) {
-  const localDate = cityLocalDate(city.tz);
-  console.log(`\n${'═'.repeat(60)}`);
-  console.log(`${city.label.toUpperCase()}  [${localDate}]`);
-  console.log('═'.repeat(60));
-
-  // ── lock check per city ─────────────────────────────────────────────────
-  if (fs.existsSync(LOCK_PATH)) {
-    const age = Date.now() - fs.statSync(LOCK_PATH).mtimeMs;
-    if (age < STALE_MS) {
-      console.log(`  ⏸  .poll.lock acquired since start — poller is running. Skipping ${city.label}.`);
-      continue;
-    }
-  }
-
-  const { completedSlots, missing, rawTicksBySlot } = await computeGaps(city, localDate);
-
-  if (!completedSlots) {
-    console.log('  No completed slots yet.');
-    continue;
-  }
-
-  console.log(`  Completed slots: ${completedSlots.length}  |  Missing: ${missing.length}`);
-  if (missing.length === 0) {
-    console.log('  All slots filled. ✓');
-    continue;
-  }
-
-  // ── dry-run: validate already-filled slots that have raw-ticks ──────────
-  if (DRY_RUN) {
-    const filledWithRaw = completedSlots.filter(
-      s => !missing.find(m => m.slot.modDay === s.modDay) && rawTicksBySlot.has(s.modDay)
-    );
-    if (filledWithRaw.length > 0) {
-      console.log(`\n  Dry-run validation (${filledWithRaw.length} filled+raw-tick slots):`);
-      for (const slot of filledWithRaw) {
-        const rawTicks = rawTicksBySlot.get(slot.modDay);
-        const [ht, rcp] = await Promise.all([
-          htCol.findOne({ city: city.label, local_date: localDate, pacing_time: { $exists: true } },
-            { projection: { _id: 0, pacing_time: 1, weighted_avg: 1, bracket: 1 } }),
-          rcpCol.findOne({ city: city.label, local_date: localDate, pacing_time: { $exists: true } },
-            { projection: { _id: 0, pacing_time: 1, weighted_avg: 1, bracket: 1 } }),
-        ]);
-        await validateFilledSlot(city, localDate, slot, rawTicks, ht, rcp);
-      }
-    }
-  }
-
-  // ── classify: replay vs rebuild ─────────────────────────────────────────
-  const replayMissing  = missing.filter(m => m.kind === 'REPLAY');
-  const rebuildMissing = missing.filter(m => m.kind === 'REBUILD');
-
-  console.log(
-    `\n  Gaps: ${missing.length} total  ` +
-    `(REPLAY: ${replayMissing.length}  REBUILD: ${rebuildMissing.length})`
-  );
-
-  // ── replay pass ─────────────────────────────────────────────────────────
-  for (const gap of replayMissing) {
-    const rawTicks = rawTicksBySlot.get(gap.slot.modDay) || [];
-    const { models, pacingTime, capturedAt } = replayTickDoc(rawTicks, city, localDate, gap.slot);
-
-    console.log(`\n  REPLAY ${gap.slot.label} (raw pacing_time: ${pacingTime})`);
-
-    // Print per-model pace for review.
-    for (const m of models) {
-      console.log(`    ${String(m.rank).padStart(2)} ${m.model.padEnd(30)} pace=${m.pace}  high=${m.high}`);
-    }
-
-    const result = await computeDoc(
-      models, pacingTime, capturedAt, city, localDate, [], []
-    );
-
-    if (result.error) {
-      console.log(`    ✗ Error: ${result.error} — skipping slot`);
-      totalSkipped++;
-      continue;
-    }
-
-    const { htDoc, rcpDoc, linearAvg, reciprocalAvg } = result;
-    console.log(`    linear avg=${linearAvg}  bracket=${htDoc.bracket}  price=${htDoc.yes_price_cents}¢`);
-    console.log(`    reciprocal avg=${reciprocalAvg}  bracket=${rcpDoc.bracket}  price=${rcpDoc.yes_price_cents}¢`);
-
-    if (DRY_RUN) {
-      if (gap.needsHT)  console.log(`    [dry-run] would insert into high-temp`);
-      if (gap.needsRcp) console.log(`    [dry-run] would insert into reciprocal`);
-      totalFilled++;
-      continue;
-    }
-
-    // ── write (blocked above) ───────────────────────────────────────────
-    if (gap.needsHT) {
-      const existing = await htCol.findOne({
-        city: city.label, local_date: localDate,
-        pacing_time: { $gte: formatLabel(Math.floor(gap.slot.modDay / 60), gap.slot.modDay % 60) },
-      });
-      if (!existing) {
-        await htCol.insertOne(htDoc);
-        console.log(`    ✓ inserted into high-temp`);
-      } else {
-        console.log(`    ⏭  slot filled (concurrent insert?) — skipping high-temp`);
-      }
-    }
-    if (gap.needsRcp) {
-      const existing = await rcpCol.findOne({
-        city: city.label, local_date: localDate,
-        pacing_time: { $gte: formatLabel(Math.floor(gap.slot.modDay / 60), gap.slot.modDay % 60) },
-      });
-      if (!existing) {
-        await rcpCol.insertOne(rcpDoc);
-        console.log(`    ✓ inserted into reciprocal`);
-      } else {
-        console.log(`    ⏭  slot filled (concurrent insert?) — skipping reciprocal`);
-      }
-    }
-    totalFilled++;
-  }
-
-  // ── rebuild pass ─────────────────────────────────────────────────────────
-  if (rebuildMissing.length > 0) {
-    await ensureBrowser();
-
-    // Gather all nearby raw-ticks for the city-day (for high derivation).
-    const allRawTicks = [];
-    for (const [modDay, ticks] of rawTicksBySlot) {
-      for (const t of ticks) {
-        t._slotMod = modDay;
-        allRawTicks.push(t);
-      }
-    }
-
-    const slotsNeeded = rebuildMissing.map(m => m.slot);
-
-    console.log(`\n  REBUILD ${slotsNeeded.length} slot(s) via chart scrape...`);
-
-    let chartResults;
+try {
+  for (const city of cities) {
+    const localDate = cityLocalDate(city.tz);
+    console.log(`\n═══ ${city.label.toUpperCase()}  [${localDate}]`);
     try {
-      chartResults = await scrapeCity(page, city.label, localDate, slotsNeeded, allRawTicks);
-    } catch (e) {
-      console.log(`  ✗ Chart scrape failed for ${city.label}: ${e.message}`);
-      totalSkipped += rebuildMissing.length;
-      continue;
-    }
+      await waitForPoller();
+      const day = await loadDay(city, localDate);
+      if (day.slots.length === 0) { console.log('  No completed slots yet.'); continue; }
+      console.log(`  Completed slots: ${day.slots.length}  |  Missing: ${day.missing.length}`);
+      validateFormulas(day);
 
-    for (const cr of chartResults) {
-      const gap = rebuildMissing.find(m => m.slot.modDay === cr.slot.modDay);
-      if (!gap) continue;
+      const replay = day.missing.filter(m => m.raw);
+      const rebuild = day.missing.filter(m => !m.raw);
+      let event = null;
+      const getEvent = async () => (event ??= await fetchEvent(buildSlug(city.label, localDate)));
 
-      console.log(`\n  REBUILD ${cr.slot.label} → obs at ${cr.pacingTime}`);
-      if (cr.missing_models.length > 0) {
-        console.log(`    missing_models: ${cr.missing_models.join(', ')}`);
+      const emit = async (gap, kind, pacingTime, capturedAt, models, extras) => {
+        try {
+          const usable = models.filter(m => parsePaceSafe(m.pace) !== null).length;
+          if (usable < 3) throw new Error(`only ${usable} usable paces`);
+          const { htDoc, rcpDoc } = await computeDocs({
+            city, localDate, pacingTime, capturedAt, models, extras, event: await getEvent(),
+          });
+          console.log(`  ${kind} ${gap.slot.label} @ ${pacingTime}`);
+          for (const [need, name, col, doc] of [[gap.needsHT, 'linear', htCol, htDoc], [gap.needsRcp, 'reciprocal', rcpCol, rcpDoc]]) {
+            if (!need) continue;
+            console.log(`    ${name.padEnd(10)} avg=${doc.weighted_avg} bracket=${doc.bracket} price=${doc.yes_price_cents ?? 'none'}`);
+            if (DRY_RUN) continue;
+            const current = await col.find({ city: city.label, local_date: localDate }, { projection: { pacing_time: 1 } }).toArray();
+            if (current.some(d => inSlot(d.pacing_time, gap.slot, city.cadence))) continue;
+            await col.insertOne(doc).catch(e => { if (e.code !== 11000) throw e; });
+          }
+          if (extras.missing_models.length) console.log(`    missing_models: ${extras.missing_models.join(', ')}`);
+          if (extras.high_unconfirmed.length) console.log(`    high_unconfirmed: ${extras.high_unconfirmed.join(', ')}`);
+          filled++;
+        } catch (e) {
+          console.log(`  ✗ ${gap.slot.label}: ${e.message} — skipped`);
+          skipped++;
+        }
+      };
+
+      for (const gap of replay) {
+        const captured = new Date(gap.raw._createdAt).toISOString();
+        await emit(gap, 'REPLAY', gap.raw._pacingTime, captured, gap.raw.models,
+          { runs_used: [], missing_models: [], high_unconfirmed: [] });
       }
-      if (cr.high_unconfirmed.length > 0) {
-        console.log(`    high_unconfirmed: ${cr.high_unconfirmed.join(', ')}`);
-      }
 
-      for (const m of cr.models) {
-        console.log(`    ${String(m.rank).padStart(2)} ${m.model.padEnd(30)} pace=${m.pace}  high=${m.high}`);
-      }
-
-      if (cr.models.length < 3) {
-        const usable = cr.models.filter(m => parsePaceSafe(m.pace) !== null).length;
-        if (usable < 3) {
-          console.log(`    ✗ Only ${usable} usable paces — skipping slot`);
-          totalSkipped++;
-          continue;
+      // Verification rides on the same page load as the rebuild.
+      const verify = [];
+      if (rebuild.length || FORCE_VERIFY) {
+        const missingMods = new Set(day.missing.map(m => m.slot.modDay));
+        for (const slot of day.slots.filter(s => !missingMods.has(s.modDay)).reverse()) {
+          const real = day.rawTicks.find(r => r._slotMod === slot.modDay);
+          if (!real) continue;
+          verify.push({ ...slot, atMs: localMinToUTC(localDate, pacingLabelToMod(real._pacingTime), city.tz), real });
+          if (verify.length === VERIFY_SLOTS) break;
         }
       }
+      if (!rebuild.length && !verify.length) continue;
 
-      const result = await computeDoc(
-        cr.models, cr.pacingTime, cr.capturedAt, city, localDate,
-        cr.missing_models, cr.high_unconfirmed
-      );
+      await waitForPoller();
+      await ensureBrowser();
+      const results = await scrapeCity(page, city.label, [...verify, ...rebuild.map(m => m.slot)], day.rawTicks);
 
-      if (result.error) {
-        console.log(`    ✗ Error: ${result.error} — skipping slot`);
-        totalSkipped++;
-        continue;
+      for (const slot of verify) {
+        const result = results.find(r => r.slot === slot);
+        if (result) validateRebuild(result, slot.real, day);
       }
-
-      const { htDoc, rcpDoc, linearAvg, reciprocalAvg } = result;
-      console.log(`    linear avg=${linearAvg}  bracket=${htDoc.bracket}  price=${htDoc.yes_price_cents}¢`);
-      console.log(`    reciprocal avg=${reciprocalAvg}  bracket=${rcpDoc.bracket}  price=${rcpDoc.yes_price_cents}¢`);
-
-      if (DRY_RUN) {
-        if (gap.needsHT)  console.log(`    [dry-run] would insert into high-temp`);
-        if (gap.needsRcp) console.log(`    [dry-run] would insert into reciprocal`);
-        totalFilled++;
-        continue;
+      for (const gap of rebuild) {
+        const r = results.find(x => x.slot === gap.slot);
+        if (!r) { console.log(`  ✗ ${gap.slot.label}: no observation — skipped`); skipped++; continue; }
+        await emit(gap, 'REBUILD', r.pacingTime, r.capturedAt, r.models,
+          { runs_used: r.runs_used, missing_models: r.missing_models, high_unconfirmed: r.high_unconfirmed });
       }
-
-      // Write (blocked by --write guard above).
-      if (gap.needsHT)  { await htCol.insertOne({ ...htDoc,  runs_used: true }); }
-      if (gap.needsRcp) { await rcpCol.insertOne({ ...rcpDoc, runs_used: true }); }
-      totalFilled++;
-    }
-
-    // Slots from slotsNeeded that got no chart result.
-    const coveredMods = new Set(chartResults.map(r => r.slot.modDay));
-    for (const gap of rebuildMissing) {
-      if (!coveredMods.has(gap.slot.modDay)) {
-        console.log(`  ✗ ${gap.slot.label}: no chart observation found — skipping`);
-        totalSkipped++;
-      }
+    } catch (e) {
+      console.log(`  ✗ ${city.label} failed: ${e.message}`);
+      skipped++;
+      await shutBrowser(); // start clean for the next city
     }
   }
+} finally {
+  await shutBrowser();
+  await client.close();
 }
 
-// ── summary ───────────────────────────────────────────────────────────────────
-
-console.log(`\n${'═'.repeat(60)}`);
-if (DRY_RUN) {
-  console.log(`DRY-RUN complete.  Would fill: ${totalFilled}  Skipped: ${totalSkipped}`);
-  console.log('Pass --write (after auto-buy guard deployed) to persist.\n');
-} else {
-  console.log(`Backfill complete.  Filled: ${totalFilled}  Skipped: ${totalSkipped}\n`);
-}
-
-if (browser) await closeBrowser(browser);
-await client.close();
+console.log(`\n${DRY_RUN ? 'DRY-RUN complete. Would fill' : 'Filled'}: ${filled} slots   Skipped: ${skipped}`);

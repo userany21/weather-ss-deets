@@ -301,7 +301,7 @@ test('unknown city does not throw', () => {
 
 // ---- backfill guard (worker-level logic, documented here as spec) -----------------------
 //
-// The worker checks: if gate().state === 'ready' AND every tick whose
+// The worker checks: if gate().state === 'ready' AND any tick whose
 // pacing_time === g2.label has backfilled === true → skip, do NOT mark attempted.
 //
 // These tests confirm gate() itself is unaffected by the backfilled field;
@@ -352,11 +352,11 @@ test('gate returns ready for a live-only first tick (worker allows buy)', () => 
 });
 
 // ── worker guard logic (pure function, no Mongo) ──────────────────────────────
-// The guard is: if signalTicks.every(t => t.backfilled === true) → skip.
+// The guard is: if signalTicks.some(t => t.backfilled === true) → skip.
 
 function applyBackfillGuard(signalLabel, ticks) {
   const signalTicks = ticks.filter(t => t.pacing_time === signalLabel);
-  if (signalTicks.length > 0 && signalTicks.every(t => t.backfilled === true)) {
+  if (signalTicks.length > 0 && signalTicks.some(t => t.backfilled === true)) {
     return 'skip';
   }
   return 'proceed';
@@ -380,14 +380,14 @@ test('guard: single live signal tick → proceed', () => {
   );
 });
 
-test('guard: backfilled + live at same label → proceed (at least one live)', () => {
-  // Should not happen in practice, but guard is conservative: any live → proceed.
+test('guard: backfilled + live at same label → skip', () => {
+  // Happens when a replay fills only one of the two collections. Real money: skip.
   assert.equal(
     applyBackfillGuard('11:47 AM', [
       { pacing_time: '11:47 AM', backfilled: true },
       { pacing_time: '11:47 AM', backfilled: false },
     ]),
-    'proceed'
+    'skip'
   );
 });
 

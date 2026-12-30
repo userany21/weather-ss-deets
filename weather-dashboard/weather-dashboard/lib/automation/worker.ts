@@ -203,7 +203,7 @@ async function processRule(
     {
       const signalLabel = g2.label;
       const signalTicks = ticks.filter((t) => t.pacing_time === signalLabel);
-      if (signalTicks.length > 0 && signalTicks.every((t) => t.backfilled === true)) {
+      if (signalTicks.length > 0 && signalTicks.some((t) => t.backfilled === true)) {
         dbg(`backfill guard ${rule.id} ${city}: signal tick "${signalLabel}" is backfilled — skip`);
         bump(summary, "signal_backfilled");
         continue; // do NOT set attempted — allow a future live tick

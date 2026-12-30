@@ -481,6 +481,13 @@ async function run() {
           continue;
         }
 
+        // A pacing time later than the clock is left over from yesterday. Capturing it would
+        // label it as today.
+        if (pacingDateTime > DateTime.now().setZone(city.tz).plus({ minutes: 10 })) {
+          console.log(`⏳ ${city.slug}: site still shows ${pacingDateTime.toFormat('h:mm a')} from the previous day`);
+          continue;
+        }
+
         console.log(`→ ${city.slug}: pacing reached/passed ${target.toFormat('h:mm a')}, capturing now`);
         await scrapeAndSend(page, city.slug, city.label, city.unit, city.tz, city.region);
 
