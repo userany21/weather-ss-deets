@@ -198,6 +198,25 @@ function isSameLocalDay(isoA, nowLocal) {
 }
 
 // ---------------------------------------------------------------------------
+// Polymarket source
+// ---------------------------------------------------------------------------
+// Polymarket (not Polymarket US) settles on AviationWeather.gov METAR.
+// Static chip (London) = only source. Dropdown (LA) = switch if needed.
+// Throws if it can't confirm, so the city is skipped.
+async function ensurePolymarketSource(page) {
+  const box = page.locator('.resolution-toggle-container[data-awc-exchanges*="Polymarket"]:visible').first();
+  await box.waitFor({ timeout: 10000 });
+
+  const selected = box.locator('.resolution-chip').filter({ hasText: 'AviationWeather.gov' });
+  if (await selected.count()) return;
+
+  await box.locator('.resolution-dropdown-trigger').click({ timeout: 5000 });
+  await box.locator('.resolution-dropdown-item[data-mode="awc"]').click({ timeout: 5000 });
+  await selected.waitFor({ timeout: 10000 });
+  await page.waitForTimeout(2000); // let the page redraw
+}
+
+// ---------------------------------------------------------------------------
 // Pacing time reader
 // ---------------------------------------------------------------------------
 async function getPagePacingTime(page) {
@@ -467,6 +486,7 @@ async function run() {
     for (const { city, target } of dueCities) {
       try {
         await page.goto(`https://wethr.net/market/${city.slug}`, { waitUntil: 'networkidle' });
+        if (city.slug !== 'hongkongobs') await ensurePolymarketSource(page);
         const pacing = await getPagePacingTime(page);
 
         const pacingDateTime = pacing
