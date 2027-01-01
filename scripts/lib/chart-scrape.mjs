@@ -30,6 +30,31 @@ export async function loginPage(page) {
 
 export const closeBrowser = browser => browser.close();
 
+// Polymarket (not Polymarket US) settles on AviationWeather.gov METAR.
+// Static chip (London) = only source. Dropdown (LA) = switch if needed.
+// Throws if it can't confirm, so the city is skipped.
+async function ensurePolymarketSource(page) {
+  const box = page.locator('.resolution-toggle-container[data-awc-exchanges*="Polymarket"]:visible').first();
+  await box.waitFor({ timeout: 10000 });
+
+  const selected = box.locator('.resolution-chip').filter({ hasText: 'AviationWeather.gov' });
+  if (await selected.count()) return;
+
+  await box.locator('.resolution-dropdown-trigger').click({ timeout: 5000 });
+  await box.locator('.resolution-dropdown-item[data-mode="awc"]').click({ timeout: 5000 });
+  await selected.waitFor({ timeout: 10000 });
+  await page.waitForTimeout(2000); // let the page redraw
+}
+
+async function assertAviationWeatherSource(page) {
+  const box = page.locator('.resolution-toggle-container[data-awc-exchanges*="Polymarket"]:visible').first();
+  await box.waitFor({ timeout: 10000 });
+  const selected = box.locator('.resolution-chip').filter({ hasText: 'AviationWeather.gov' });
+  if (!(await selected.count())) {
+    throw new Error('resolution source is not AviationWeather.gov');
+  }
+}
+
 /** Datasets of the model chart only (never mixed with the other charts on the page). */
 export async function extractModelChart(page) {
   await page.waitForFunction(() => {
@@ -151,12 +176,20 @@ export async function scrapeCity(page, cityLabel, slotsNeeded, rawTicks) {
   const city = cityInfo(cityLabel);
   if (!city) throw new Error(`Unknown city: ${cityLabel}`);
 
-  await page.goto(`https://wethr.net/market/${city.slug}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`https://wethr.net/market/${city.slug}`, { waitUntil: 'networkidle' });
+  if (city.slug !== 'hongkongobs') {
+    try {
+      await ensurePolymarketSource(page);
+    } catch (err) {
+      throw new Error(`Polymarket source not confirmed: ${err.message}`);
+    }
+  }
   await page.waitForSelector('text=Model Details', { timeout: 30_000 });
   await page.waitForSelector('text=/PACING FROM/i', { timeout: 30_000 });
   const datasets = await extractModelChart(page);
   const table = await readTable(page);
   if (table.length === 0) throw new Error('Model Details table is empty (logged out?)');
+  if (city.slug !== 'hongkongobs') await assertAviationWeatherSource(page);
 
   return buildSlotResults({ city, slotsNeeded, rawTicks, datasets, table });
 }
