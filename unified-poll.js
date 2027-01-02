@@ -332,20 +332,21 @@ async function scrapeAndSend(page, slug, label, unit, timezone, region) {
   await page.evaluate((code) => { eval(code); }, onclickCode);
   await page.waitForTimeout(500);
 
-  const pacingRaw      = await page.locator('text=/PACING FROM/i').first().textContent();
-  const pacingMatch    = pacingRaw.match(/(\d{1,2}:\d{2}\s*(?:AM|PM))/i);
-  const pacingTimeText = pacingMatch ? pacingMatch[1].toUpperCase() : null;
-
   const table = page.locator('div, section')
     .filter({ hasText: 'Model Details' })
     .filter({ has: page.locator('table') })
     .last()
     .locator('table');
 
-  const rows   = await table.locator('tbody tr').all();
+  const snap = await table.evaluateAll(tables => ({
+    pacing: document.body.textContent.match(/PACING FROM\s*(\d{1,2}:\d{2}\s*(?:AM|PM))/i)?.[1] ?? null,
+    rows: tables.flatMap(t => [...t.querySelectorAll('tbody tr')]
+      .map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent))),
+  }));
+  const pacingTimeText = snap.pacing ? snap.pacing.replace(/\s+/g, ' ').toUpperCase() : null;
+
   const models = [];
-  for (const row of rows) {
-    const cells = await row.locator('td').allTextContents();
+  for (const cells of snap.rows) {
     if (cells.length < 10) continue;
 
     const modelName = cells[0].trim().replace(/\s*\(.*?\)\s*$/, '').trim();
